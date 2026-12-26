@@ -1,0 +1,175 @@
+// Subset of the QSC node's public API (src/qsc/protos/qsc.proto).
+// Field numbers and enum values must stay in sync with the node.
+syntax = "proto3";
+
+package qsc;
+
+option java_package = "org.qsc.wallet.proto";
+option java_multiple_files = true;
+
+service PublicAPI {
+  rpc GetNodeState (GetNodeStateReq) returns (GetNodeStateResp);
+  rpc GetBlockByNumber (GetBlockByNumberReq) returns (GetBlockByNumberResp);
+  rpc GetOptimizedAddressState (GetAddressStateReq) returns (GetOptimizedAddressStateResp);
+  rpc TransferCoins (TransferCoinsReq) returns (TransferCoinsResp);
+  rpc PushTransaction (PushTransactionReq) returns (PushTransactionResp);
+  rpc GetTransactionsByAddress (GetTransactionsByAddressReq) returns (GetTransactionsByAddressResp);
+}
+
+message GetNodeStateReq {}
+
+message GetNodeStateResp {
+  NodeInfo info = 1;
+}
+
+message NodeInfo {
+  enum State {
+    UNKNOWN = 0;
+    UNSYNCED = 1;
+    SYNCING = 2;
+    SYNCED = 3;
+    FORKED = 4;
+  }
+  string version = 1;
+  State state = 2;
+  uint32 num_connections = 3;
+  uint32 num_known_peers = 4;
+  uint64 uptime = 5;
+  uint64 block_height = 6;
+  bytes block_last_hash = 7;
+  string network_id = 8;
+  uint64 finalized_height = 9;
+  uint64 base_fee = 10;
+}
+
+message GetBlockByNumberReq {
+  uint64 block_number = 1;
+}
+
+message GetBlockByNumberResp {
+  Block block = 1;
+}
+
+message Block {
+  BlockHeader header = 1;
+}
+
+message BlockHeader {
+  bytes hash_header = 1;
+  uint64 block_number = 2;
+  uint64 timestamp_seconds = 3;
+  bytes hash_header_prev = 4;
+}
+
+message GetAddressStateReq {
+  bytes address = 1;
+  bool exclude_ots_bitfield = 2;
+  bool exclude_transaction_hashes = 3;
+}
+
+message GetOptimizedAddressStateResp {
+  OptimizedAddressState state = 1;
+}
+
+message OptimizedAddressState {
+  bytes address = 1;
+  uint64 balance = 2;
+  uint64 nonce = 3;
+  uint64 ots_bitfield_used_page = 4;
+  uint64 used_ots_key_count = 5;
+  uint64 transaction_hash_count = 6;
+  uint64 tokens_count = 7;
+  uint64 slaves_count = 8;
+  uint64 lattice_pk_count = 9;
+  uint64 multi_sig_address_count = 10;
+  uint64 multi_sig_spend_count = 11;
+  uint64 inbox_message_count = 12;
+  uint64 staked_balance = 17;
+  uint64 unbonding_balance = 18;
+  uint64 unbonding_height = 19;
+  uint64 pending_reward = 20;
+}
+
+message TransferCoinsReq {
+  bytes master_addr = 1;
+  repeated bytes addresses_to = 2;
+  repeated uint64 amounts = 3;
+  bytes message_data = 4;
+  uint64 fee = 5;
+  bytes xmss_pk = 6;
+}
+
+message TransferCoinsResp {
+  TransactionExtended extended_transaction_unsigned = 1;
+}
+
+message TransactionExtended {
+  // Field 1 is the block header in the node schema; do not reuse it.
+  Transaction tx = 2;
+  uint64 size = 4;
+}
+
+enum SignatureScheme {
+  SIGNATURE_SCHEME_UNSPECIFIED = 0;
+  SIGNATURE_SCHEME_SLH_DSA_SHA2_256S = 2;
+  SIGNATURE_SCHEME_ML_DSA_44 = 3;
+  SIGNATURE_SCHEME_ML_DSA_65 = 4;
+  SIGNATURE_SCHEME_ML_DSA_87 = 5;
+}
+
+message Transaction {
+  bytes master_addr = 1;
+  uint64 fee = 2;
+  bytes public_key = 3;
+  bytes signature = 4;
+  uint64 nonce = 5;
+  bytes transaction_hash = 6;
+
+  oneof transactionType {
+    Transfer transfer = 7;
+  }
+
+  uint32 version = 33;
+  SignatureScheme signature_scheme = 32;
+
+  message Transfer {
+    repeated bytes addrs_to = 1;
+    repeated uint64 amounts = 2;
+    bytes message_data = 3;
+  }
+}
+
+message PushTransactionReq {
+  Transaction transaction_signed = 1;
+}
+
+message PushTransactionResp {
+  enum ResponseCode {
+    UNKNOWN = 0;
+    ERROR = 1;
+    VALIDATION_FAILED = 2;
+    SUBMITTED = 3;
+  }
+  ResponseCode error_code = 1;
+  string error_description = 2;
+  bytes tx_hash = 3;
+}
+
+message GetTransactionsByAddressReq {
+  bytes address = 1;
+  uint64 item_per_page = 2;
+  uint64 page_number = 3;
+}
+
+message GetTransactionsByAddressResp {
+  repeated GetTransactionResp transactions_detail = 1;
+}
+
+message GetTransactionResp {
+  Transaction tx = 1;
+  uint64 confirmations = 2;
+  uint64 block_number = 3;
+  bytes block_header_hash = 4;
+  uint64 timestamp = 5;
+  bytes addr_from = 6;
+}
