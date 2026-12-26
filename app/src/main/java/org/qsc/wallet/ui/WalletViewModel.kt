@@ -13,11 +13,39 @@ import org.qsc.wallet.core.SignatureScheme
 import org.qsc.wallet.core.WalletEntry
 import org.qsc.wallet.data.HistoryItem
 import org.qsc.wallet.data.SendResult
+import org.qsc.wallet.data.SendStatus
 import org.qsc.wallet.data.WalletRepository
 import org.qsc.wallet.ui.i18n.AppLanguage
 
+data class SubmitUnknown(
+    val recipient: String,
+    val amountShor: Long,
+    val feeCapShor: Long,
+    val detail: String?,
+)
+
+/**
+ * UI state. Security-relevant fields:
+ * - [locked]: app-lock gate. While true the wallet UI is not rendered and
+ *   sensitive ViewModel actions refuse to run. This is a UI gate only; the
+ *   vault Keystore key is not user-authentication-bound (core), so it does
+ *   not protect against an attacker who can run code as the app.
+ * - [balanceKnown]/[balanceError]: a failed refresh must never render as a
+ *   0 balance. [balanceKnown] is false until a snapshot succeeds; after a
+ *   later failure the last known balance stays visible but marked stale via
+ *   [balanceError].
+ * - [submitUnknown]: a send whose outcome could not be determined. While
+ *   set, further sends are blocked until the user checks history and
+ *   acknowledges, because resending can double-pay.
+ */
 data class WalletUiState(
     val wallet: WalletEntry? = null,
+    val locked: Boolean = false,
+    val balanceKnown: Boolean = false,
+    val balanceError: String? = null,
+    val baseFeeShor: Long? = null,
+    val historyComplete: Boolean = true,
+    val submitUnknown: SubmitUnknown? = null,
     val entryCount: Int = 0,
     val storedWallet: Boolean = false,
     val signedOut: Boolean = false,
@@ -53,40 +81,114 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
     /** New wallet that is not saved until the 24-word check passes. */
     private var pendingWallet: WalletEntry? = null
 
+    private var backgroundedAtMs: Long? = null
+    private var lastAuthenticatedAtMs: Long = 0L
+
     init {
         restore()
     }
 
     private fun restore() {
         val stored = repository.hasWallet()
-        _state.update { it.copy(storedWallet = stored) }
         if (!stored) {
-            _state.update { it.copy(restoring = false) }
+            _state.update { it.copy(storedWallet = false, locked = false, restoring = false) }
             return
         }
-        if (repository.isSignedOut()) {
-            _state.update { it.copy(signedOut = true, restoring = false) }
+        // A stored wallet starts locked. The vault is not decrypted into UI
+        // state until the user passes device-credential authentication
+        // (unlock()); "signed out" is just a stronger form of locked.
+        _state.update {
+            it.copy(
+                storedWallet = true,
+                signedOut = repository.isSignedOut(),
+                locked = true,
+                restoring = false,
+            )
+        }
+    }
+
+    /**
+     * Called by the UI only after device-credential authentication succeeds
+     * (or, on a device with no lock screen, after the explicit no-lock
+     * warning is confirmed). Loads the stored wallet if it is not loaded.
+     */
+    fun unlock() {
+        lastAuthenticatedAtMs = System.currentTimeMillis()
+        backgroundedAtMs = null
+        val current = _state.value
+        if (current.wallet != null || pendingWallet != null) {
+            _state.update {
+                it.copy(
+                    locked = false,
+                    signedOut = false,
+                    wallet = it.wallet ?: pendingWallet,
+                    createdMnemonic = it.createdMnemonic ?: pendingWallet?.mnemonic,
+                )
+            }
+            refresh()
             return
         }
+        if (!current.storedWallet) {
+            _state.update { it.copy(locked = false) }
+            return
+        }
+        if (current.busy) return
         viewModelScope.launch {
+            _state.update { it.copy(busy = true, error = null, notice = null) }
             try {
-                val wallet = withContext(Dispatchers.IO) { repository.wallet() }
-                if (wallet == null) {
-                    _state.update { it.copy(restoring = false) }
-                    return@launch
-                }
+                val wallet = repository.openSavedWallet()
+                    ?: throw IllegalStateException(t("The saved wallet cannot be opened"))
                 _state.update {
                     it.copy(
                         wallet = wallet.primary,
                         entryCount = wallet.entries.size,
                         storedWallet = true,
-                        restoring = false,
+                        signedOut = false,
+                        locked = false,
                     )
                 }
                 refresh()
             } catch (e: Exception) {
-                _state.update { it.copy(restoring = false, error = messageOf(e)) }
+                _state.update { it.copy(error = messageOf(e)) }
+            } finally {
+                _state.update { it.copy(busy = false, busyLabel = null) }
             }
+        }
+    }
+
+    /** Record a successful step-up authentication for a sensitive action. */
+    fun noteAuthenticated() {
+        lastAuthenticatedAtMs = System.currentTimeMillis()
+    }
+
+    /** Lock now: drop the wallet from UI state; unlock reloads it. */
+    fun lockNow() {
+        if (!_state.value.storedWallet && _state.value.wallet == null && pendingWallet == null) return
+        _state.update {
+            it.copy(
+                locked = true,
+                wallet = null,
+                createdMnemonic = null,
+                sent = null,
+                balanceKnown = false,
+                balanceError = null,
+                history = emptyList(),
+                blockHeight = null,
+                synced = null,
+            )
+        }
+    }
+
+    fun onAppBackgrounded() {
+        backgroundedAtMs = System.currentTimeMillis()
+    }
+
+    /** Auto-lock on resume after [AUTO_LOCK_TIMEOUT_MS] in the background. */
+    fun onAppForegrounded() {
+        val since = backgroundedAtMs ?: return
+        backgroundedAtMs = null
+        if (System.currentTimeMillis() - since >= AUTO_LOCK_TIMEOUT_MS) {
+            lockNow()
         }
     }
 
@@ -104,6 +206,7 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
                         wallet = entry,
                         entryCount = 1,
                         signedOut = false,
+                        locked = false,
                         createdMnemonic = entry.mnemonic,
                         notice = null,
                     )
@@ -136,6 +239,7 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
                         entryCount = 1,
                         storedWallet = true,
                         signedOut = false,
+                        locked = false,
                         createdMnemonic = null,
                         notice = t("Wallet created. Keep your recovery phrase safe."),
                     )
@@ -160,6 +264,7 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
                         entryCount = 1,
                         storedWallet = true,
                         signedOut = false,
+                        locked = false,
                         createdMnemonic = null,
                         notice = t("Wallet restored."),
                     )
@@ -173,12 +278,13 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
         }
     }
 
-    fun importWallet(text: String, passphrase: CharArray?) {
+    fun importWallet(text: String, passphrase: CharArray?, allowLegacy: Boolean = false) {
         if (_state.value.busy) return
         viewModelScope.launch {
             _state.update { it.copy(busy = true, busyLabel = t("Importing wallet…"), error = null) }
             try {
-                val entry = repository.importWallet(text, passphrase)
+                val imported = repository.importWalletDetailed(text, passphrase, allowLegacy)
+                val entry = imported.entry
                 val count = repository.wallet()?.entries?.size ?: 1
                 _state.update {
                     it.copy(
@@ -186,7 +292,12 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
                         entryCount = count,
                         storedWallet = true,
                         signedOut = false,
-                        notice = t("Wallet imported."),
+                        locked = false,
+                        notice = if (imported.warnings.isEmpty()) {
+                            t("Wallet imported.")
+                        } else {
+                            imported.warnings.joinToString(" ")
+                        },
                     )
                 }
                 refresh()
@@ -199,11 +310,18 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
     }
 
     fun refresh(showSpinner: Boolean = true) {
-        if (_state.value.wallet == null) return
+        if (_state.value.wallet == null || _state.value.locked) return
         viewModelScope.launch {
             if (showSpinner) _state.update { it.copy(loading = true) }
             try {
                 val snapshot = repository.snapshot()
+                // Node numerics are uint64 on the wire and arrive as signed
+                // Long; a negative balance/fee is a lying or broken node,
+                // not a balance. Surface it as an error, never as 0.
+                require(
+                    snapshot.account.balance >= 0 && snapshot.account.staked >= 0 &&
+                        snapshot.account.pendingReward >= 0 && snapshot.status.baseFee >= 0,
+                ) { "the node returned invalid account data" }
                 _state.update {
                     it.copy(
                         balanceShor = snapshot.account.balance,
@@ -213,41 +331,162 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
                         blockHeight = snapshot.status.height,
                         synced = snapshot.status.synced,
                         networkId = snapshot.status.networkId,
+                        baseFeeShor = snapshot.status.baseFee,
+                        historyComplete = snapshot.historyComplete,
+                        balanceKnown = true,
+                        balanceError = null,
                     )
                 }
             } catch (e: Exception) {
-                _state.update { it.copy(error = messageOf(e)) }
+                // Keep any previously known balance (marked stale by
+                // balanceError); if none was ever loaded, balanceKnown stays
+                // false so the UI shows "could not load", not 0.
+                // Core snapshot() propagates account/history failures
+                // (no masked zero/empty), so this error state is reliable.
+                _state.update { it.copy(balanceError = messageOf(e), error = messageOf(e)) }
             } finally {
                 _state.update { it.copy(loading = false) }
             }
         }
     }
 
-    fun send(recipient: String, amountShor: Long, feeShor: Long) {
-        if (_state.value.busy) return
+    /**
+     * Send after the UI has (a) shown the full recipient, amount and fee cap
+     * in the review dialog and (b) passed device-credential step-up auth.
+     *
+     * [feeCapShor] is the maximum fee the user confirmed. It is checked here
+     * against the entered fee, the estimated network minimum and the known
+     * balance, but UI checks cannot bind a malicious node: core/data must
+     * enforce the same cap at signing time and refuse a prepared transaction
+     * whose fee/recipient/amount differ from what was confirmed.
+     * The cap is passed to repository.send(..., feeCapShor), which enforces
+     * it in core verifyPrepared before signing.
+     */
+    fun send(recipient: String, amountShor: Long, feeShor: Long, feeCapShor: Long) {
+        val current = _state.value
+        if (current.busy) return
+        if (current.locked) {
+            _state.update { it.copy(error = t("The wallet is locked. Unlock it first.")) }
+            return
+        }
+        if (current.submitUnknown != null) {
+            _state.update {
+                it.copy(
+                    error = t(
+                        "A previous transaction outcome is unknown. Check your history before sending again.",
+                    ),
+                )
+            }
+            return
+        }
+        if (!current.balanceKnown) {
+            _state.update {
+                it.copy(error = t("The balance could not be loaded. Refresh before sending."))
+            }
+            return
+        }
+        if (feeCapShor < feeShor || amountShor <= 0 || feeShor < 0 || feeCapShor < 0 ||
+            amountShor > current.balanceShor - feeCapShor
+        ) {
+            _state.update {
+                it.copy(error = t("The amount and fee cap do not fit the known balance."))
+            }
+            return
+        }
+        val estimatedMinimum = current.wallet?.let {
+            FeeEstimate.estimatedMinimumFee(current.baseFeeShor, it.scheme)
+        }
+        if (estimatedMinimum != null && estimatedMinimum > feeCapShor) {
+            _state.update {
+                it.copy(
+                    error = t(
+                        "The estimated network minimum fee is above your fee cap. Raise the cap to continue.",
+                    ),
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             _state.update {
                 it.copy(busy = true, busyLabel = t("Signing and sending…"), error = null, sent = null)
             }
             try {
-                val result = repository.send(recipient, amountShor, feeShor)
-                _state.update { it.copy(sent = result, notice = t("Transaction submitted.")) }
+                val result = repository.send(recipient, amountShor, feeShor, feeCapShor)
+                when (result.status) {
+                    SendStatus.CONFIRMED -> _state.update {
+                        it.copy(sent = result, notice = t("Transaction confirmed in your history."))
+                    }
+                    SendStatus.SUBMITTED_UNCONFIRMED -> _state.update {
+                        it.copy(
+                            sent = result,
+                            notice = t("The node reported the transaction as submitted. It is not confirmed until it appears in your history."),
+                        )
+                    }
+                    SendStatus.UNKNOWN -> _state.update {
+                        it.copy(
+                            submitUnknown = SubmitUnknown(
+                                recipient = recipient,
+                                amountShor = amountShor,
+                                feeCapShor = feeCapShor,
+                                detail = result.description,
+                            ),
+                            error = null,
+                            notice = null,
+                        )
+                    }
+                }
                 refresh(showSpinner = false)
             } catch (e: Exception) {
-                _state.update { it.copy(error = messageOf(e)) }
+                val message = messageOf(e)
+                if (looksLikeLocalValidationError(message) &&
+                    !looksLikeUnknownSubmitOutcome(message)
+                ) {
+                    _state.update { it.copy(error = message) }
+                } else {
+                    // The transaction may already be on chain. Do not present
+                    // this as a clean failure and do not allow an immediate
+                    // resend (double-pay risk).
+                    _state.update {
+                        it.copy(
+                            submitUnknown = SubmitUnknown(
+                                recipient = recipient,
+                                amountShor = amountShor,
+                                feeCapShor = feeCapShor,
+                                detail = message,
+                            ),
+                            error = null,
+                            notice = null,
+                        )
+                    }
+                    refresh(showSpinner = false)
+                }
             } finally {
                 _state.update { it.copy(busy = false, busyLabel = null) }
             }
         }
     }
 
-    suspend fun buildExport(passphrase: CharArray): String = withContext(Dispatchers.IO) {
-        repository.exportWallet(passphrase)
+    /** User checked history and accepts the unknown-outcome risk. */
+    fun acknowledgeSubmitUnknown() {
+        _state.update { it.copy(submitUnknown = null) }
+        refresh(showSpinner = false)
     }
 
-    fun saveEndpoint(input: String) {
+    suspend fun buildExport(passphrase: CharArray): String {
+        check(!_state.value.locked) { "the wallet is locked" }
+        require(passphrase.size >= EXPORT_MIN_PASSPHRASE_LENGTH) {
+            "use a passphrase of at least $EXPORT_MIN_PASSPHRASE_LENGTH characters"
+        }
+        return withContext(Dispatchers.IO) { repository.exportWallet(passphrase) }
+    }
+
+    fun saveEndpoint(input: String, plaintextAcknowledged: Boolean = false) {
+        if (_state.value.locked && _state.value.storedWallet) {
+            _state.update { it.copy(error = t("The wallet is locked. Unlock it first.")) }
+            return
+        }
         try {
-            repository.setEndpoint(input)
+            repository.setEndpoint(input, plaintextAcknowledged)
             _state.update {
                 it.copy(endpoint = repository.endpoint().toString(), notice = t("Node updated."))
             }
@@ -270,33 +509,16 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
             language = repository.language(),
             storedWallet = repository.hasWallet(),
             signedOut = true,
+            locked = repository.hasWallet(),
             notice = repository.texts().get("You are signed out. The wallet stays on this device."),
         )
     }
 
-    fun openSavedWallet() {
-        if (_state.value.busy) return
-        viewModelScope.launch {
-            _state.update { it.copy(busy = true, error = null, notice = null) }
-            try {
-                val wallet = repository.openSavedWallet()
-                    ?: throw IllegalStateException(t("The saved wallet cannot be opened"))
-                _state.update {
-                    it.copy(
-                        wallet = wallet.primary,
-                        entryCount = wallet.entries.size,
-                        storedWallet = true,
-                        signedOut = false,
-                    )
-                }
-                refresh()
-            } catch (e: Exception) {
-                _state.update { it.copy(error = messageOf(e)) }
-            } finally {
-                _state.update { it.copy(busy = false, busyLabel = null) }
-            }
-        }
-    }
+    /**
+     * Open the saved wallet. The UI must authenticate first; this is the
+     * same path as [unlock] and is kept for the onboarding button.
+     */
+    fun openSavedWallet() = unlock()
 
     /** The user closed the new recovery phrase check. Delete the new wallet. */
     fun cancelWalletCreation() {
@@ -310,6 +532,9 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
     }
 
     fun eraseWallet() {
+        // UI gates this with device-credential auth (or the explicit
+        // no-device-lock warning). No locked check here: erasing an
+        // unopenable stored wallet from onboarding must stay possible.
         pendingWallet = null
         repository.deleteWallet()
         _state.value = WalletUiState(

@@ -128,6 +128,8 @@ fun MessageBanner(
 @Composable
 fun BalanceCard(
     balanceShor: Long,
+    balanceKnown: Boolean = true,
+    balanceError: String? = null,
     stakedShor: Long,
     pendingRewardShor: Long,
     address: String,
@@ -189,7 +191,8 @@ fun BalanceCard(
                 Spacer(Modifier.size(10.dp))
                 Row(verticalAlignment = Alignment.Bottom) {
                     Text(
-                        text = formatQscGrouped(balanceShor),
+                        // A failed load is shown as unknown, never as 0.
+                        text = if (balanceKnown) formatQscGrouped(balanceShor) else "—",
                         style = MaterialTheme.typography.displaySmall,
                         color = QscText,
                         maxLines = 1,
@@ -201,6 +204,18 @@ fun BalanceCard(
                         style = MaterialTheme.typography.titleMedium,
                         color = QscGold,
                         modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                }
+                if (!balanceKnown || balanceError != null) {
+                    Spacer(Modifier.size(8.dp))
+                    Text(
+                        text = if (balanceKnown) {
+                            str("Balance may be out of date: the last refresh failed. Pull Refresh to retry.")
+                        } else {
+                            str("Balance could not be loaded. This does not mean the balance is zero. Check the node connection and refresh.")
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = QscGold,
                     )
                 }
                 Spacer(Modifier.size(14.dp))

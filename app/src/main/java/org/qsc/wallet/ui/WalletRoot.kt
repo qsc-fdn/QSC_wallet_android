@@ -6,10 +6,14 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Alignment
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -23,6 +27,7 @@ import org.qsc.wallet.ui.screens.OnboardingScreen
 import org.qsc.wallet.ui.screens.ReceiveScreen
 import org.qsc.wallet.ui.screens.SendScreen
 import org.qsc.wallet.ui.screens.SettingsScreen
+import org.qsc.wallet.ui.components.LockScreen
 import org.qsc.wallet.ui.components.RecoveryPhraseDialog
 import org.qsc.wallet.ui.i18n.LocalTexts
 import org.qsc.wallet.ui.i18n.str
@@ -42,6 +47,22 @@ fun WalletRoot() {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val texts = textsFor(state.language)
 
+    // Auto-lock: record backgrounding, re-authenticate on resume after the
+    // timeout (lock state lives in the ViewModel). Short trips to the
+    // keyguard/document picker do not lock.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> viewModel.onAppBackgrounded()
+                Lifecycle.Event.ON_START -> viewModel.onAppForegrounded()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     CompositionLocalProvider(LocalTexts provides texts) {
         QscTheme {
             Surface(modifier = Modifier.fillMaxSize(), color = QscBackground) {
@@ -49,13 +70,15 @@ fun WalletRoot() {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = QscGold)
                     }
+                } else if (state.locked) {
+                    LockScreen(state = state, onUnlocked = viewModel::unlock)
                 } else if (state.wallet == null) {
                     OnboardingScreen(state = state, viewModel = viewModel)
                 } else {
                     WalletNavigation(state = state, viewModel = viewModel)
                 }
             }
-            state.createdMnemonic?.let { phrase ->
+            if (!state.locked) state.createdMnemonic?.let { phrase ->
                 RecoveryPhraseDialog(
                     phrase = phrase,
                     title = str("Your 24-word recovery phrase"),

@@ -97,4 +97,59 @@ object WalletCrypto {
             }
         }
     }
+
+    /** Verify [signature] over [message] under [publicKey]. Never throws on a bad signature. */
+    fun verify(
+        scheme: SignatureScheme,
+        publicKey: ByteArray,
+        message: ByteArray,
+        signature: ByteArray,
+    ): Boolean {
+        if (publicKey.size != scheme.publicKeySize || signature.size != scheme.signatureSize) {
+            return false
+        }
+        return try {
+            when (scheme) {
+                SignatureScheme.SLH_DSA_SHA2_256S -> {
+                    val signer = SLHDSASigner()
+                    signer.init(false, SLHDSAPublicKeyParameters(SLHDSAParameters.sha2_256s, publicKey))
+                    signer.verifySignature(message, signature)
+                }
+                else -> {
+                    val signer = MLDSASigner()
+                    signer.init(false, MLDSAPublicKeyParameters(mldsaParams(scheme), publicKey))
+                    signer.update(message, 0, message.size)
+                    signer.verifySignature(signature)
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * True only if [secretKey] and [publicKey] are a matching pair for
+     * [scheme]. SLH-DSA secret keys embed the public key, so that is a
+     * direct comparison (and avoids a very slow SLH-DSA signature).
+     * ML-DSA expanded secret keys do not embed the public key, so bind by
+     * signing a fixed domain-separated challenge and verifying it under
+     * the claimed public key; the signature never leaves this call.
+     * Used on import so a tampered/mismatched wallet file cannot import
+     * as receivable-but-unspendable.
+     */
+    fun keyPairMatches(scheme: SignatureScheme, publicKey: ByteArray, secretKey: ByteArray): Boolean {
+        if (publicKey.size != scheme.publicKeySize || secretKey.size != scheme.secretKeySize) {
+            return false
+        }
+        if (scheme == SignatureScheme.SLH_DSA_SHA2_256S) {
+            return secretKey.copyOfRange(64, 128).contentEquals(publicKey)
+        }
+        val challenge = "QSC-KEY-BINDING-V1".toByteArray(Charsets.US_ASCII) + publicKey
+        val signature = try {
+            sign(scheme, secretKey, challenge)
+        } catch (_: Exception) {
+            return false
+        }
+        return verify(scheme, publicKey, challenge, signature)
+    }
 }

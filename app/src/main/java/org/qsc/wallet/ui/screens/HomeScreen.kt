@@ -40,6 +40,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import org.qsc.wallet.ui.WalletUiState
+import org.qsc.wallet.ui.EndpointSecurity
 import org.qsc.wallet.ui.WalletViewModel
 import org.qsc.wallet.ui.components.ActivityRow
 import org.qsc.wallet.ui.components.BalanceCard
@@ -104,9 +105,33 @@ fun HomeScreen(
                     modifier = Modifier.padding(horizontal = 0.dp),
                 )
             }
+            if (EndpointSecurity.isPlaintextEndpoint(state.endpoint)) {
+                item {
+                    QscCard {
+                        Text(
+                            str("Plaintext node connection"),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            str(
+                                "This wallet is talking to %s without encryption. Anyone on the network " +
+                                    "path can see your address and transactions and can impersonate the node. " +
+                                    "Use a grpcs:// endpoint with a valid TLS certificate (see Settings).",
+                                state.endpoint,
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = QscMuted,
+                        )
+                    }
+                }
+            }
             item {
                 BalanceCard(
                     balanceShor = state.balanceShor,
+                    balanceKnown = state.balanceKnown,
+                    balanceError = state.balanceError,
                     stakedShor = state.stakedShor,
                     pendingRewardShor = state.pendingRewardShor,
                     address = entry.address,
@@ -147,17 +172,36 @@ fun HomeScreen(
                 Spacer(Modifier.height(4.dp))
                 SectionHeader(str("Recent activity"))
             }
+            if (!state.historyComplete && state.history.isNotEmpty()) {
+                item {
+                    QscCard {
+                        Text(
+                            str("Some activity could not be loaded, so this history may be incomplete."),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
             if (state.history.isEmpty()) {
                 item {
                     QscCard {
                         Text(
-                            str("No transactions yet."),
+                            if (state.balanceError != null && !state.balanceKnown) {
+                                str("Activity could not be loaded.")
+                            } else {
+                                str("No transactions yet.")
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = QscMuted,
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            str("Send or receive QSC to see activity here."),
+                            if (state.balanceError != null && !state.balanceKnown) {
+                                str("The node did not answer. Empty here does not mean there is no activity.")
+                            } else {
+                                str("Send or receive QSC to see activity here.")
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = QscMuted,
                         )

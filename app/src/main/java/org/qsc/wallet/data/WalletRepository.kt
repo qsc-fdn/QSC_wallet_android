@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.qsc.wallet.core.Bip39
 import org.qsc.wallet.core.Bip39Derivation
+import org.qsc.wallet.core.Hex
 import org.qsc.wallet.core.KeystoreVault
 import org.qsc.wallet.core.QscAddress
 import org.qsc.wallet.core.SignatureScheme
@@ -18,14 +19,44 @@ import org.qsc.wallet.core.WalletJson
 import org.qsc.wallet.ui.i18n.AppLanguage
 import org.qsc.wallet.ui.i18n.Texts
 import org.qsc.wallet.ui.i18n.textsFor
+import java.math.BigInteger
 
 data class RemoteSnapshot(
     val status: NodeStatus,
     val account: AccountState,
     val history: List<HistoryItem>,
+    /** False when some history records could not be read; do not present as complete. */
+    val historyComplete: Boolean = true,
+    /** True when the node connection used for this snapshot was plaintext. */
+    val insecurePlaintext: Boolean = false,
 )
 
-data class SendResult(val txHash: String, val description: String)
+/**
+ * Outcome of a send. Only [CONFIRMED] is success: the locally computed
+ * tx hash was observed in history. [SUBMITTED_UNCONFIRMED] means the node
+ * accepted the transaction and echoed our hash, but inclusion was not
+ * observed in time. [UNKNOWN] means the signature left this device and
+ * the outcome could not be determined — the UI must tell the user to
+ * check history before sending again, and must never auto-retry (a retry
+ * with a fresh nonce could double-pay).
+ */
+enum class SendStatus { CONFIRMED, SUBMITTED_UNCONFIRMED, UNKNOWN }
+
+data class SendResult(
+    val txHash: String,
+    val description: String,
+    val status: SendStatus = SendStatus.CONFIRMED,
+    /** Actual fee of the signed transaction, in shor. */
+    val feeShor: Long = 0,
+    val nonce: Long = 0,
+)
+
+/** Import outcome including legacy-format warnings for the UI to surface. */
+data class WalletImport(
+    val entry: WalletEntry,
+    val legacy: Boolean,
+    val warnings: List<String>,
+)
 
 class WalletRepository(context: Context) {
     private val appContext = context.applicationContext
@@ -65,22 +96,58 @@ class WalletRepository(context: Context) {
         wallet
     }
 
-    fun endpoint(): NodeEndpoint = try {
-        // An old build stored a previous Oracle address. Move it to the new default.
-        val stored = prefs.getString(KEY_ENDPOINT, null)
-        if (stored in NodeEndpoint.LEGACY_DEFAULTS) {
-            prefs.edit().putString(KEY_ENDPOINT, NodeEndpoint.DEFAULT).apply()
+    /**
+     * The configured endpoint with its transport security state. A bare
+     * (plaintext) endpoint, including the built-in default, carries
+     * requiresPlaintextAcknowledgement until the user confirms the
+     * insecure-connection warning; no connection is made before that.
+     */
+    fun endpoint(): NodeEndpoint {
+        val parsed = try {
+            // An old build stored a previous Oracle address. Move it to the new default.
+            val stored = prefs.getString(KEY_ENDPOINT, null)
+            if (stored in NodeEndpoint.LEGACY_DEFAULTS) {
+                prefs.edit()
+                    .putString(KEY_ENDPOINT, NodeEndpoint.DEFAULT)
+                    .putBoolean(KEY_PLAINTEXT_ACK, false)
+                    .apply()
+                NodeEndpoint.parse(NodeEndpoint.DEFAULT)
+            } else {
+                NodeEndpoint.parse(stored ?: NodeEndpoint.DEFAULT)
+            }
+        } catch (_: Exception) {
             NodeEndpoint.parse(NodeEndpoint.DEFAULT)
-        } else {
-            NodeEndpoint.parse(stored ?: NodeEndpoint.DEFAULT)
         }
-    } catch (_: Exception) {
-        NodeEndpoint.parse(NodeEndpoint.DEFAULT)
+        return if (!parsed.useTls && !parsed.plaintextAcknowledged &&
+            prefs.getBoolean(KEY_PLAINTEXT_ACK, false)
+        ) {
+            parsed.copy(plaintextAcknowledged = true)
+        } else {
+            parsed
+        }
     }
 
-    fun setEndpoint(input: String) {
-        val endpoint = NodeEndpoint.parse(input)
-        prefs.edit().putString(KEY_ENDPOINT, endpoint.toString()).apply()
+    /**
+     * Store a new endpoint. `grpcs://` is TLS; `grpc://` is plaintext the
+     * user explicitly chose; a bare host is plaintext that still needs
+     * [acknowledgePlaintextEndpoint] (or [plaintextAcknowledged] here,
+     * passed only after showing the warning) before it can be used.
+     */
+    fun setEndpoint(input: String, plaintextAcknowledged: Boolean = false) {
+        val parsed = NodeEndpoint.parse(input)
+        val acknowledged = !parsed.useTls &&
+            (parsed.plaintextAcknowledged || plaintextAcknowledged)
+        val endpoint = parsed.copy(plaintextAcknowledged = acknowledged)
+        prefs.edit()
+            .putString(KEY_ENDPOINT, endpoint.toString())
+            .putBoolean(KEY_PLAINTEXT_ACK, acknowledged)
+            .apply()
+        dropClient()
+    }
+
+    /** Record that the user confirmed the insecure-plaintext warning for the current endpoint. */
+    fun acknowledgePlaintextEndpoint() {
+        prefs.edit().putBoolean(KEY_PLAINTEXT_ACK, true).apply()
         dropClient()
     }
 
@@ -134,15 +201,29 @@ class WalletRepository(context: Context) {
         )
     }
 
-    suspend fun importWallet(text: String, passphrase: CharArray?): WalletEntry = withContext(Dispatchers.IO) {
-        val wallet = try {
-            WalletJson.importNodeWallet(text, passphrase)
+    /**
+     * Import a wallet file. Plaintext/legacy files are refused unless
+     * [allowLegacy] is true (pass only after the user confirmed the
+     * warning); the result still flags them in [WalletImport.legacy] /
+     * [WalletImport.warnings] so the UI can show the warning afterwards.
+     */
+    suspend fun importWalletDetailed(
+        text: String,
+        passphrase: CharArray?,
+        allowLegacy: Boolean = false,
+    ): WalletImport = withContext(Dispatchers.IO) {
+        val result = try {
+            WalletJson.importNodeWalletDetailed(text, passphrase, allowLegacy)
         } catch (e: org.json.JSONException) {
             throw IllegalArgumentException("this file is not a QSC wallet")
         }
-        persist(wallet)
-        wallet.primary
+        persist(result.wallet)
+        WalletImport(result.wallet.primary, result.legacy, result.warnings)
     }
+
+    /** Import, refusing plaintext/legacy files. Prefer [importWalletDetailed]. */
+    suspend fun importWallet(text: String, passphrase: CharArray?): WalletEntry =
+        importWalletDetailed(text, passphrase, allowLegacy = false).entry
 
     suspend fun exportWallet(passphrase: CharArray): String = withContext(Dispatchers.IO) {
         val wallet = wallet() ?: throw IllegalStateException("there is no wallet to export")
@@ -155,25 +236,27 @@ class WalletRepository(context: Context) {
         prefs.edit().putBoolean(KEY_SIGNED_OUT, false).apply()
     }
 
+    /**
+     * Fresh node status, balance and history. Failures propagate: a failed
+     * balance/history read is an error for the UI to show, never a masked
+     * zero balance or empty history.
+     */
     suspend fun snapshot(): RemoteSnapshot = withContext(Dispatchers.IO) {
         val wallet = wallet() ?: throw IllegalStateException("there is no wallet")
         val entry = wallet.primary
         try {
+            val target = endpoint()
             val client = client()
             val status = client.nodeStatus()
-            val account = try {
-                client.accountState(entry.addressBytes)
-            } catch (e: StatusRuntimeException) {
-                logFailure("accountState", e)
-                AccountState(0, 0, 0, 0, 0, 0, 0)
-            }
-            val history = try {
-                client.history(entry.addressBytes)
-            } catch (e: Exception) {
-                logFailure("history", e)
-                emptyList()
-            }
-            RemoteSnapshot(status, account, history)
+            val account = client.accountState(entry.addressBytes)
+            val history = client.historyResult(entry.addressBytes)
+            RemoteSnapshot(
+                status = status,
+                account = account,
+                history = history.items,
+                historyComplete = history.complete,
+                insecurePlaintext = target.isInsecurePlaintext,
+            )
         } catch (e: StatusRuntimeException) {
             throw IllegalStateException(friendlyStatus(e), e)
         } catch (e: StatusException) {
@@ -187,6 +270,9 @@ class WalletRepository(context: Context) {
         val current = sharedClient
         if (current != null && sharedEndpoint == target) return current
         current?.let { runCatching { it.close() } }
+        sharedClient = null
+        sharedEndpoint = null
+        // NodeClient refuses unacknowledged plaintext; let that propagate.
         return NodeClient(target).also {
             sharedClient = it
             sharedEndpoint = target
@@ -200,89 +286,200 @@ class WalletRepository(context: Context) {
         sharedEndpoint = null
     }
 
-    private fun logFailure(step: String, e: Exception) {
-        android.util.Log.w("QscWallet", "$step failed: ${e.javaClass.simpleName}: ${e.message}")
-    }
-
     private fun nodeError(description: String?): String =
         texts().get(description?.takeIf { it.isNotBlank() } ?: "the node call failed")
 
+    /**
+     * Send [amountShor] to [recipient]. [feeShor] is the requested fee
+     * (0 = network minimum) and [feeCapShor], when given, is the maximum
+     * fee the user confirmed; it is never exceeded. Without [feeCapShor],
+     * an explicit [feeShor] is its own cap and a blank fee is capped by
+     * [TransactionCodec.blankFeeCap] (at most 0.01 QSC). The node-prepared
+     * transaction is verified field by field against this intent and the
+     * pinned mainnet chain_id before signing; any mismatch refuses.
+     *
+     * Exactly one push is attempted. Success ([SendStatus.CONFIRMED]) is
+     * reported only when the locally computed tx hash is observed in
+     * history; otherwise the result is SUBMITTED_UNCONFIRMED or UNKNOWN
+     * and the caller must not retry automatically.
+     */
     suspend fun send(
         recipient: String,
         amountShor: Long,
         feeShor: Long,
+        feeCapShor: Long? = null,
     ): SendResult = withContext(Dispatchers.IO) {
         require(amountShor > 0) { "enter an amount greater than zero" }
         require(feeShor >= 0) { "the fee cannot be negative" }
+        require(feeCapShor == null || feeCapShor >= feeShor) {
+            "the fee cap is below the requested fee"
+        }
         val wallet = wallet() ?: throw IllegalStateException("there is no wallet")
         val entry = wallet.primary
         val to = QscAddress.decode(recipient)
         require(!to.contentEquals(entry.addressBytes)) { "the recipient is the sending address" }
 
+        val client: NodeClient
+        val signed: org.qsc.wallet.proto.Transaction
+        val verifiedFee: Long
+        val expectedNonce: Long
         try {
-            val client = client()
+            client = client()
             val status = client.nodeStatus()
-            val chainId = client.chainId()
-            val version = TransactionCodec.versionAt(status.height + 1)
-            val account = client.accountState(entry.addressBytes)
-            val nonce = account.nonce + 1
-
-            // The node charges the base fee per byte of the final signed
-            // transaction and drops transactions that pay less. Sign, measure
-            // the final size, and raise the fee when it is too low.
-            var fee = feeShor
-            var signed = prepareAndSign(client, entry, to, amountShor, fee, chainId, nonce, version)
-            var rounds = 0
-            while (status.baseFee > 0 && rounds < 3 &&
-                signed.fee < status.baseFee * signed.serializedSize
-            ) {
-                fee = status.baseFee * signed.serializedSize
-                require(account.balance >= amountShor + fee) {
-                    "the balance does not cover the amount and fee"
-                }
-                signed = prepareAndSign(client, entry, to, amountShor, fee, chainId, nonce, version)
-                rounds++
+            if (!status.synced) {
+                throw IllegalStateException("the node is not synced. Nothing was signed.")
             }
-            require(account.balance >= amountShor + signed.fee) {
-                "the balance does not cover the amount and fee"
-            }
-
-            val outcome = client.push(signed)
-            if (!outcome.submitted) {
+            if (status.height < TransactionCodec.KECCAK512_ACTIVATION_HEIGHT) {
+                // Mainnet is far past the v2 activation height; a node
+                // claiming less is on another chain or far behind. Never
+                // downgrade the envelope on a node's say-so.
                 throw IllegalStateException(
-                    buildString {
-                        append(texts().get("the node rejected the transaction"))
-                        if (outcome.description.isNotBlank()) append(": ${outcome.description}")
-                    },
+                    "the node reports a block height before the current network. Nothing was signed.",
                 )
             }
-            SendResult(txHash = outcome.txHash, description = outcome.description)
+            // Refuse a node on a different chain; sign only for the pin.
+            TransactionCodec.verifyChainId(client.chainId())
+            val account = client.accountState(entry.addressBytes)
+            if (account.nonce == Long.MAX_VALUE) {
+                throw IllegalStateException("the account nonce is out of range. Nothing was signed.")
+            }
+            expectedNonce = account.nonce + 1
+            if (BigInteger.valueOf(amountShor) > BigInteger.valueOf(account.balance)) {
+                throw IllegalStateException("the balance does not cover the amount and fee")
+            }
+
+            val feeCap = feeCapShor ?: if (feeShor == 0L) {
+                TransactionCodec.blankFeeCap(amountShor)
+            } else {
+                feeShor
+            }
+            val intent = TransactionCodec.Intent(
+                fromAddress = entry.addressBytes,
+                publicKey = entry.publicKey,
+                scheme = entry.scheme,
+                toAddress = to,
+                amountShor = amountShor,
+                feeCapShor = feeCap,
+                expectedNonce = expectedNonce,
+            )
+
+            // The node charges baseFee per byte of the final signed
+            // transaction and drops transactions that pay less. Size the
+            // signed form without signing, raise the requested fee when
+            // needed, but never above the cap: a node inflating baseFee
+            // can at most make us refuse, not burn the balance as fees.
+            var fee = feeShor
+            var verified: TransactionCodec.Verified? = null
+            var rounds = 0
+            while (verified == null) {
+                val prepared = client.prepareTransfer(entry.publicKey, to, amountShor, fee)
+                val candidate = TransactionCodec.verifyPrepared(prepared, intent)
+                val required = BigInteger.valueOf(status.baseFee) *
+                    BigInteger.valueOf(
+                        TransactionCodec.estimatedSignedSize(candidate.taggedTx, entry.scheme).toLong(),
+                    )
+                when {
+                    required <= BigInteger.valueOf(candidate.feeShor) -> verified = candidate
+                    required > BigInteger.valueOf(feeCap) -> throw IllegalStateException(
+                        "the network fee is above your limit. Enter a higher fee explicitly " +
+                            "if you want to pay it. Nothing was signed.",
+                    )
+                    rounds >= 3 -> throw IllegalStateException(
+                        "the node did not prepare the transaction with the requested fee. " +
+                            "Nothing was signed.",
+                    )
+                    else -> {
+                        fee = required.toLong()
+                        rounds++
+                    }
+                }
+            }
+            val verifiedTx = verified
+                ?: throw IllegalStateException("the transaction was not verified. Nothing was signed.")
+            verifiedFee = verifiedTx.feeShor
+            val total = BigInteger.valueOf(amountShor) + BigInteger.valueOf(verifiedFee)
+            if (total > BigInteger.valueOf(account.balance)) {
+                throw IllegalStateException("the balance does not cover the amount and fee")
+            }
+            signed = TransactionCodec.signVerified(verifiedTx, entry.scheme, entry.secretKey)
         } catch (e: StatusRuntimeException) {
             throw IllegalStateException(friendlyStatus(e), e)
         } catch (e: StatusException) {
             throw IllegalStateException(nodeError(e.status.description), e)
         }
+
+        // From here the signature leaves the device exactly once. A
+        // transport failure is an unknown outcome, not a failure to retry.
+        val localTxHash = Hex.encode(signed.transactionHash.toByteArray())
+        var outcome: PushOutcome? = null
+        try {
+            outcome = client.push(signed)
+        } catch (_: StatusRuntimeException) {
+            // Outcome unknown; inclusion polling below may still confirm it.
+        } catch (_: StatusException) {
+            // Outcome unknown; inclusion polling below may still confirm it.
+        }
+        if (outcome != null && !outcome.submitted &&
+            (outcome.code == "ERROR" || outcome.code == "VALIDATION_FAILED")
+        ) {
+            throw IllegalStateException(
+                buildString {
+                    append(texts().get("the node rejected the transaction"))
+                    val description = outcome.description.trim().take(200)
+                    if (description.isNotBlank()) append(": $description")
+                },
+            )
+        }
+        val pushOutcome = outcome
+        val claimMatches = pushOutcome != null && pushOutcome.submitted &&
+            pushOutcome.txHash.equals(localTxHash, ignoreCase = true)
+        val included = pollForInclusion(client, entry.addressBytes, localTxHash)
+        val status = when {
+            included -> SendStatus.CONFIRMED
+            claimMatches -> SendStatus.SUBMITTED_UNCONFIRMED
+            else -> SendStatus.UNKNOWN
+        }
+        val description = when (status) {
+            SendStatus.CONFIRMED -> "Confirmed. Transaction $localTxHash"
+            SendStatus.SUBMITTED_UNCONFIRMED ->
+                "Submitted but not yet confirmed. Transaction $localTxHash has not " +
+                    "appeared in history yet — check history before sending again."
+            SendStatus.UNKNOWN ->
+                "The outcome is unknown: the node did not confirm submission of " +
+                    "transaction $localTxHash. Check history before sending again — do not resend yet."
+        }
+        SendResult(
+            txHash = localTxHash,
+            description = description,
+            status = status,
+            feeShor = verifiedFee,
+            nonce = expectedNonce,
+        )
     }
 
-    private fun prepareAndSign(
-        client: NodeClient,
-        entry: org.qsc.wallet.core.WalletEntry,
-        to: ByteArray,
-        amountShor: Long,
-        feeShor: Long,
-        chainId: ByteArray,
-        nonce: Long,
-        version: Int,
-    ): org.qsc.wallet.proto.Transaction {
-        val prepared = client.prepareTransfer(entry.publicKey, to, amountShor, feeShor)
-        return TransactionCodec.finalize(
-            prepared = prepared,
-            chainId = chainId,
-            nonce = nonce,
-            scheme = entry.scheme,
-            secretKey = entry.secretKey,
-            version = version,
-        )
+    /**
+     * Poll history for [txHashHex] (locally computed) until it appears or
+     * the bound expires. Only observed inclusion counts as confirmation;
+     * a node's SUBMITTED claim alone never does.
+     */
+    private fun pollForInclusion(client: NodeClient, address: ByteArray, txHashHex: String): Boolean {
+        val deadline = System.currentTimeMillis() + INCLUSION_TIMEOUT_MS
+        while (true) {
+            try {
+                if (client.hasTransaction(address, txHashHex)) return true
+            } catch (_: Exception) {
+                // Keep polling until the deadline; a failed read is not
+                // evidence the transaction is absent.
+            }
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0) return false
+            try {
+                Thread.sleep(minOf(INCLUSION_POLL_MS, remaining))
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
     }
 
     private fun persist(wallet: Wallet) {
@@ -301,7 +498,10 @@ class WalletRepository(context: Context) {
 
     private companion object {
         const val KEY_ENDPOINT = "endpoint"
+        const val KEY_PLAINTEXT_ACK = "endpoint_plaintext_acknowledged"
         const val KEY_LANGUAGE = "language"
         const val KEY_SIGNED_OUT = "signed_out"
+        const val INCLUSION_TIMEOUT_MS = 75_000L
+        const val INCLUSION_POLL_MS = 3_000L
     }
 }

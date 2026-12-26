@@ -65,7 +65,13 @@ import org.qsc.wallet.core.Bip39
 import org.qsc.wallet.core.Bip39Derivation
 import org.qsc.wallet.core.SignatureScheme
 import org.qsc.wallet.ui.WalletUiState
+import org.qsc.wallet.ui.AuthOutcome
+import org.qsc.wallet.ui.ImportAssessment
+import org.qsc.wallet.ui.ImportRisk
+import org.qsc.wallet.ui.ImportRiskClassifier
+import org.qsc.wallet.ui.SensitiveAction
 import org.qsc.wallet.ui.WalletViewModel
+import org.qsc.wallet.ui.rememberDeviceAuthenticator
 import org.qsc.wallet.ui.components.MessageBanner
 import org.qsc.wallet.ui.components.RestorePhraseDialog
 import org.qsc.wallet.ui.i18n.LocalTexts
@@ -87,6 +93,35 @@ fun OnboardingScreen(state: WalletUiState, viewModel: WalletViewModel) {
     var showImportDialog by remember { mutableStateOf(false) }
     var showEraseDialog by remember { mutableStateOf(false) }
     var showRestoreDialog by remember { mutableStateOf(false) }
+    var importAssessment by remember { mutableStateOf<ImportAssessment?>(null) }
+    var showImportWarning by remember { mutableStateOf(false) }
+    var pendingNoLockAction by remember { mutableStateOf<SensitiveAction?>(null) }
+    var authMessage by remember { mutableStateOf<String?>(null) }
+    val msgAuthFailed = str("Authentication was cancelled or failed.")
+    val msgImportTooLarge = str("That file is too large to be a QSC wallet file.")
+
+    fun performAction(action: SensitiveAction) {
+        when (action) {
+            SensitiveAction.UNLOCK -> viewModel.openSavedWallet()
+            SensitiveAction.ERASE -> showEraseDialog = true
+            else -> Unit
+        }
+    }
+
+    val authenticate = rememberDeviceAuthenticator { action, outcome ->
+        when (outcome) {
+            AuthOutcome.AUTHENTICATED -> {
+                viewModel.noteAuthenticated()
+                authMessage = null
+                performAction(action)
+            }
+            // Unlock/erase warn explicitly without a device lock; they are
+            // not failed closed (erase must stay reachable), but they must
+            // never proceed silently.
+            AuthOutcome.NO_DEVICE_LOCK -> pendingNoLockAction = action
+            AuthOutcome.CANCELLED_OR_FAILED -> authMessage = msgAuthFailed
+        }
+    }
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
     val texts = LocalTexts.current
@@ -95,9 +130,12 @@ fun OnboardingScreen(state: WalletUiState, viewModel: WalletViewModel) {
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             val text = withContext(Dispatchers.IO) { readText(context, uri) }
-            if (text != null) {
+            if (text == null) {
+                authMessage = msgImportTooLarge
+            } else {
                 importText = text
                 importName = displayName(context, uri)
+                importAssessment = ImportRiskClassifier.classify(text)
                 passphrase = ""
                 showImportDialog = true
             }
@@ -156,6 +194,15 @@ fun OnboardingScreen(state: WalletUiState, viewModel: WalletViewModel) {
                     notice = state.notice,
                     onDismiss = viewModel::clearMessages,
                 )
+                authMessage?.let { message ->
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        message,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center,
+                    )
+                }
 
                 if (state.signedOut && state.storedWallet) {
                     Card(
@@ -177,7 +224,7 @@ fun OnboardingScreen(state: WalletUiState, viewModel: WalletViewModel) {
                             )
                             Spacer(Modifier.height(14.dp))
                             Button(
-                                onClick = { viewModel.openSavedWallet() },
+                                onClick = { authenticate(SensitiveAction.UNLOCK) },
                                 enabled = !state.busy,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -209,7 +256,7 @@ fun OnboardingScreen(state: WalletUiState, viewModel: WalletViewModel) {
                                 color = QscMuted,
                             )
                             Spacer(Modifier.height(10.dp))
-                            TextButton(onClick = { showEraseDialog = true }) {
+                            TextButton(onClick = { authenticate(SensitiveAction.ERASE) }) {
                                 Icon(Icons.Outlined.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.size(6.dp))
                                 Text(str("Erase local wallet"), color = MaterialTheme.colorScheme.error)
@@ -355,8 +402,13 @@ fun OnboardingScreen(state: WalletUiState, viewModel: WalletViewModel) {
     }
 
     if (showImportDialog) {
+        val assessment = importAssessment
         AlertDialog(
-            onDismissRequest = { showImportDialog = false },
+            onDismissRequest = {
+                showImportDialog = false
+                importText = null
+                passphrase = ""
+            },
             title = { Text(str("Open %s", importName.ifBlank { str("wallet file") })) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -365,6 +417,14 @@ fun OnboardingScreen(state: WalletUiState, viewModel: WalletViewModel) {
                         style = MaterialTheme.typography.bodyMedium,
                         color = QscMuted,
                     )
+                    if (assessment?.requiresWarning == true) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            importRiskWarning(assessment.risk),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
                         value = passphrase,
@@ -380,14 +440,84 @@ fun OnboardingScreen(state: WalletUiState, viewModel: WalletViewModel) {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        val text = importText ?: return@TextButton
-                        showImportDialog = false
-                        viewModel.importWallet(text, passphrase.takeIf { it.isNotEmpty() }?.toCharArray())
+                        if (assessment?.requiresWarning == true) {
+                            // Second, explicit confirmation for plaintext /
+                            // legacy / unsupported-format imports.
+                            showImportWarning = true
+                        } else {
+                            val text = importText ?: return@TextButton
+                            showImportDialog = false
+                            val chars = passphrase.takeIf { it.isNotEmpty() }?.toCharArray()
+                            importText = null
+                            passphrase = ""
+                            viewModel.importWallet(text, chars)
+                            chars?.fill('\u0000')
+                        }
                     },
                 ) { Text(str("Import")) }
             },
             dismissButton = {
-                TextButton(onClick = { showImportDialog = false }) { Text(str("Cancel")) }
+                TextButton(
+                    onClick = {
+                        showImportDialog = false
+                        importText = null
+                        passphrase = ""
+                    },
+                ) { Text(str("Cancel")) }
+            },
+        )
+    }
+
+    if (showImportWarning) {
+        val assessment = importAssessment
+        AlertDialog(
+            onDismissRequest = { showImportWarning = false },
+            title = { Text(str("Import this wallet file anyway?")) },
+            text = {
+                Text(
+                    assessment?.let { importRiskWarning(it.risk) }
+                        ?: str("This wallet file is not in the expected encrypted format."),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val text = importText ?: return@TextButton
+                        showImportWarning = false
+                        showImportDialog = false
+                        val chars = passphrase.takeIf { it.isNotEmpty() }?.toCharArray()
+                        importText = null
+                        passphrase = ""
+                        viewModel.importWallet(text, chars)
+                        chars?.fill('\u0000')
+                    },
+                ) { Text(str("I understand, import anyway")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showImportWarning = false }) { Text(str("Cancel")) }
+            },
+        )
+    }
+
+    pendingNoLockAction?.let { action ->
+        AlertDialog(
+            onDismissRequest = { pendingNoLockAction = null },
+            title = { Text(str("No device lock is set")) },
+            text = {
+                Text(
+                    str("This device has no PIN, pattern, password or biometric lock, so this cannot be authenticated. Anyone holding this phone can open or erase the wallet. Set a device lock in Android Settings."),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingNoLockAction = null
+                        performAction(action)
+                    },
+                ) { Text(str("I understand, continue")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingNoLockAction = null }) { Text(str("Cancel")) }
             },
         )
     }
@@ -422,8 +552,50 @@ fun OnboardingScreen(state: WalletUiState, viewModel: WalletViewModel) {
     }
 }
 
+@androidx.compose.runtime.Composable
+private fun importRiskWarning(risk: ImportRisk): String = when (risk) {
+    ImportRisk.PLAINTEXT -> str(
+        "Warning: this wallet file appears to be UNENCRYPTED. Anyone who has this file can spend " +
+            "the funds, and the secret key may already have been copied. Import only if you trust " +
+            "where the file came from, then export an encrypted backup and delete plaintext copies.",
+    )
+    ImportRisk.LEGACY_OR_UNKNOWN_ENCRYPTED -> str(
+        "Warning: this wallet file uses a legacy or unknown encryption format. The legacy format " +
+            "has no integrity protection and a weak key derivation, so a wrong passphrase or a " +
+            "tampered file may not be detected. After importing, export a fresh encrypted backup.",
+    )
+    ImportRisk.UNSUPPORTED_QSCW3 -> str(
+        "Warning: this wallet file uses the unsupported QSCW3 format. It must not be decrypted as " +
+            "a legacy file; importing will likely fail. Convert it with the node or web wallet first.",
+    )
+    ImportRisk.QSCW4 -> str(
+        "Warning: this wallet file uses the QSCW4 (scrypt) format. Import depends on core support " +
+            "for QSCW4; if it fails, convert it with the node or web wallet. Do not treat a failure " +
+            "as a wrong passphrase.",
+    )
+    ImportRisk.UNKNOWN -> str(
+        "Warning: this file is not recognised as an encrypted QSCW2 wallet. It may be plaintext, " +
+            "legacy-encrypted, or not a wallet at all. Import only if you trust its source.",
+    )
+    ImportRisk.ENCRYPTED_QSCW2 -> str("Encrypted QSCW2 wallet file.")
+}
+
+/** Bounded read: a wallet.json is kilobytes; refuse anything huge. */
 private fun readText(context: Context, uri: Uri): String? = try {
-    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        val limit = 2 * 1024 * 1024
+        val buffer = ByteArray(8192)
+        val out = java.io.ByteArrayOutputStream()
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > limit) return@use null
+            out.write(buffer, 0, read)
+        }
+        String(out.toByteArray(), Charsets.UTF_8)
+    }
 } catch (_: Exception) {
     null
 }

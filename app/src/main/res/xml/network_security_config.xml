@@ -1,7 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cleartext is disabled app-wide. The node connection must use TLS
+  (grpcs://hostname:port with a valid certificate for that hostname).
+  A plaintext custom endpoint will fail to connect rather than silently
+  downgrading; that is intentional. Do not add cleartext exceptions for
+  node endpoints: a plaintext node can be impersonated by anyone on the
+  network path.
+-->
 <network-security-config>
-    <!-- QSC nodes expose a plaintext gRPC API on port 19009. -->
-    <base-config cleartextTrafficPermitted="true">
+    <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>

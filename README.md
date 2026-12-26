@@ -7,23 +7,46 @@ sibling projects `QSC_wallet`, `QSC_node` and `QSC_explorer`:
 - keys and signatures are ML-DSA-44/65/87 and SLH-DSA-SHA2-256s
 - the wallet file is the node's `wallet.json` format, encrypted with the same
   QSCW2 (AES-256-GCM + PBKDF2) payload format
-- transactions are prepared by the node's public gRPC API, signed on the
-  device, and pushed back to the node
+- transactions are signed on the device and pushed back to the node; the
+  prepared transaction must be verified locally against the recipient,
+  amount and fee cap the user confirmed before signing (never blind-sign
+  node-prepared bytes)
 
 ## Features
 
 - Create a wallet with ML-DSA-44 (default), ML-DSA-65, ML-DSA-87 or
-  SLH-DSA-SHA2-256s.
-- Import an existing `wallet.json` (node CLI or web wallet), including encrypted
-  files, or drop the file on the phone and open it from the app.
-- Show balance, stake, pending rewards, block height and recent activity.
-- Send QSC with an optional fee. The app uses the node's minimum fee when the
-  fee field is empty and signs locally.
+  SLH-DSA-SHA2-256s. Creation shows a 24-word BIP39 recovery phrase and
+  requires a word check before the wallet is saved.
+- Restore from a 24-word BIP39 recovery phrase (scheme, key index and
+  optional BIP39 passphrase selectable on restore; creation is index 0 with
+  no BIP39 passphrase), and reveal the phrase later from Settings after
+  device-credential authentication.
+- Import an existing `wallet.json` (node CLI or web wallet) with the in-app
+  file picker, including encrypted files. There is no "open with" intent:
+  the file must be chosen from inside the app. Plaintext, legacy-encrypted
+  and unsupported-format files produce an explicit warning before import.
+- Show balance, stake, pending rewards, block height and recent activity. A
+  failed balance load is shown as unknown, never as 0.
+- Send QSC with an optional fee and a maximum fee cap confirmed in the
+  review dialog, which shows the full recipient address. The app uses the
+  node's minimum fee when the fee field is empty (up to the cap) and signs
+  locally. A send whose outcome is unknown blocks resending until the user
+  checks history.
 - Receive with a QR code, copy or share.
-- Export an encrypted node-compatible backup before you need it.
+- Export an encrypted node-compatible backup (passphrase at least 12
+  characters) before you need it.
+- App lock: opening the wallet and sending, exporting, revealing the phrase,
+  erasing, or changing the node endpoint require device-credential
+  authentication (biometric/PIN/pattern/password via the system keyguard).
+  The wallet auto-locks after time in the background. If the device has no
+  secure lock screen, phrase reveal and export are disabled and other
+  actions warn explicitly; set a device lock.
 - Keys are encrypted at rest with a non-exportable Android Keystore key.
-- Screenshots are blocked; the wallet is excluded from cloud backup and device
-  transfer.
+- `FLAG_SECURE` is set on the activity window; whether Compose dialog
+  windows (phrase, restore, export) inherit it still needs on-device
+  verification, so do not rely on screenshot blocking for dialogs yet. The
+  wallet is excluded from cloud backup and device transfer
+  (`allowBackup=false`, `data_extraction_rules.xml`).
 
 ## Build
 
@@ -64,9 +87,17 @@ To make the release files:
 The release build is minified and resource-shrunk with R8, not debuggable, and
 uses the same version code and name in `app/build.gradle.kts`.
 
-The app talks to a node over the plaintext gRPC API on port 19009. The default
-endpoint is `170.106.143.251:19009` (the Tencent node); change it in
-**Settings → Network**. Use your own node for best privacy.
+The node connection must use TLS: configure a `grpcs://hostname:19009`
+endpoint in **Settings → Network**, where the node presents a valid TLS
+certificate for that hostname. Cleartext traffic is disabled in the manifest
+(`usesCleartextTraffic=false`) and in `network_security_config.xml`, so a
+plaintext endpoint — including the historical default bare-IP endpoint
+`170.106.143.251:19009` — will fail to connect rather than silently
+downgrading. That is intentional: over plaintext gRPC anyone on the network
+path can impersonate the node, see your address and transactions, and feed
+the app false data. A TLS certificate is normally issued for a DNS hostname,
+not a bare IP, so the node needs a hostname. Use your own node for best
+privacy.
 
 The node must accept connections on that address. A node that binds
 `public_api_host: 127.0.0.1` is reachable only on the machine it runs on.
@@ -77,6 +108,7 @@ The node must accept connections on that address. A node that binds
 app/src/main/proto/qscwallet.proto        subset of the node public API
 app/src/main/java/org/qsc/wallet/
   core/QscAddress.kt                     address derivation and QIP-55
+  core/Bip39.kt, Bip39Derivation.kt      24-word phrase + QSC key derivation
   core/WalletCrypto.kt                   Bouncy Castle key generation / signing
   core/TransactionCodec.kt               node-identical signing and tx hashes
   core/WalletCipher.kt                   QSCW2 and legacy wallet payload encryption
@@ -84,7 +116,8 @@ app/src/main/java/org/qsc/wallet/
   core/KeystoreVault.kt                  at-rest encryption with Android Keystore
   data/NodeClient.kt                     gRPC calls
   data/WalletRepository.kt               storage, refresh and send flow
-  ui/                                    Compose screens, theme and view model
+  ui/                                    Compose screens, theme, view model,
+                                         app lock (DeviceAuth.kt)
 ```
 
 ## Compatibility notes
@@ -95,12 +128,22 @@ app/src/main/java/org/qsc/wallet/
   the node's version is the one that matters here.
 - The node requires a signature-scheme tag on every transaction. The app sets
   the tag and signs it; the older web wallet does not set it.
-- The chain id is `genesis_prev_headerhash || genesis_header_hash`, read from
-  block 0 on the node at send time. It is not hard-coded.
+- The mainnet chain id is pinned in the client (genesis
+  `genesis_prev_headerhash || genesis_header_hash`); a node reporting a
+  different chain id must be refused, never signed for. Do not read the
+  chain id from the connected node at send time and trust it: that allows
+  cross-chain/fork replay. A devnet override, if any, must be explicit
+  local configuration, never a node claim.
 - Only single-address `wallet.json` files are created. Import can read several
   addresses; the first one is used by the UI.
-- Mnemonic recovery is not available for these stateless keys. Back up the
-  encrypted `wallet.json`.
+- Mnemonic recovery IS available: wallets are created from a 24-word BIP39
+  phrase, can be restored from it, and the phrase can be revealed in
+  Settings after authentication. Write the phrase down offline; also keep
+  an encrypted `wallet.json` backup. If a BIP39 passphrase was used on
+  restore, the phrase alone does not restore that wallet — keep the
+  passphrase too. Derivation is compatible with the web wallet and node for
+  all four schemes at the formula level (see the unit-test vectors), subject
+  to on-device verification of Bouncy Castle seeded key generation.
 
 ## Verification done during development
 
@@ -113,14 +156,22 @@ Python code:
   node's `Transaction` class byte for byte, and the node's verifier accepts the
   signed transaction.
 
-Unit tests (`app/src/test/java/org/qsc/wallet/core/WalletCoreTest.kt`) check the
-address vector, parsing a real `TransferCoinsResp` fixture from the node proto,
-the signing hash, ML-DSA signing and the QSCW2 wallet encryption. Run them with:
+Unit tests under `app/src/test/java/org/qsc/wallet/` cover the BIP39
+derivation vectors (all four schemes, index 0/1, with/without passphrase),
+prepared-transaction substitution refusal, and QSCW2 600k/200k interop plus
+QSCW3-unsupported handling, in addition to the earlier address-vector,
+proto-fixture, signing-hash and ML-DSA tests. Some tests target core APIs
+being fixed in parallel and may not compile until that work lands. Run them
+with:
 
 ```sh
 ./gradlew testDebugUnitTest
 ```
 
 `./gradlew assembleDebug` builds a signed debug APK at
-`app/build/outputs/apk/debug/app-debug.apk`. The app was not installed or run,
-because no Android device or emulator was attached to the development machine.
+`app/build/outputs/apk/debug/app-debug.apk`. The app was not installed or run
+on a device or emulator during development, and the security fixes described
+above have likewise not been verified on a real device. Before trusting it
+with real funds: run it on hardware and verify the keyguard/app-lock flow,
+auto-lock, `FLAG_SECURE` on dialog windows, TLS endpoint connection, and
+BIP39 restore against the web/node vectors.

@@ -1,7 +1,5 @@
 package org.qsc.wallet.ui.screens
 
-import android.app.Activity
-import android.app.KeyguardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -52,7 +50,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.qsc.wallet.BuildConfig
 import org.qsc.wallet.ui.WalletUiState
+import org.qsc.wallet.ui.AuthOutcome
+import org.qsc.wallet.ui.EndpointSecurity
+import org.qsc.wallet.ui.EXPORT_MIN_PASSPHRASE_LENGTH
+import org.qsc.wallet.ui.SensitiveAction
 import org.qsc.wallet.ui.WalletViewModel
+import org.qsc.wallet.ui.failsClosedWithoutDeviceLock
+import org.qsc.wallet.ui.rememberDeviceAuthenticator
 import org.qsc.wallet.ui.components.MessageBanner
 import org.qsc.wallet.ui.components.QscBottomBar
 import org.qsc.wallet.ui.components.QscCard
@@ -87,19 +91,60 @@ fun SettingsScreen(
     var confirmPassphrase by remember { mutableStateOf("") }
     var exportError by remember { mutableStateOf<String?>(null) }
     var pendingJson by remember { mutableStateOf<String?>(null) }
+    var authMessage by remember { mutableStateOf<String?>(null) }
+    var pendingNoLockAction by remember { mutableStateOf<SensitiveAction?>(null) }
+    var showPlaintextEndpointWarning by remember { mutableStateOf(false) }
     val exportedText = str("Encrypted wallet exported")
     val writeFailText = str("Could not write the file")
-    val shortPassText = str("Use at least 8 characters.")
+    val shortPassText = str("Use at least 12 characters.")
     val mismatchText = str("The passphrases do not match.")
     val exportFailText = str("The export failed.")
-    val unlockTitle = str("Unlock to show the recovery phrase")
-    val keyguard = remember(context) {
-        context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    val msgAuthFailed = str("Authentication was cancelled or failed.")
+    val msgNoLockRefused = str(
+        "This device has no PIN, pattern, password or biometric lock, so this is disabled. " +
+            "Set a device lock in Android Settings first.",
+    )
+
+    fun performAction(action: SensitiveAction) {
+        when (action) {
+            SensitiveAction.REVEAL_PHRASE -> showPhrase = true
+            SensitiveAction.EXPORT -> {
+                passphrase = ""
+                confirmPassphrase = ""
+                exportError = null
+                showExport = true
+            }
+            SensitiveAction.ERASE -> showErase = true
+            SensitiveAction.ENDPOINT_CHANGE -> {
+                // Plaintext endpoints need a second, explicit confirmation.
+                if (EndpointSecurity.isPlaintextEndpoint(endpointText)) {
+                    showPlaintextEndpointWarning = true
+                } else {
+                    viewModel.saveEndpoint(endpointText.trim())
+                }
+            }
+            else -> Unit
+        }
     }
-    val phraseUnlockLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) showPhrase = true
+
+    // Step-up device-credential auth. Reveal/export fail closed when the
+    // device has no secure lock; erase/endpoint change warn explicitly.
+    val authenticate = rememberDeviceAuthenticator { action, outcome ->
+        when (outcome) {
+            AuthOutcome.AUTHENTICATED -> {
+                viewModel.noteAuthenticated()
+                authMessage = null
+                performAction(action)
+            }
+            AuthOutcome.NO_DEVICE_LOCK -> {
+                if (action.failsClosedWithoutDeviceLock()) {
+                    authMessage = msgNoLockRefused
+                } else {
+                    pendingNoLockAction = action
+                }
+            }
+            AuthOutcome.CANCELLED_OR_FAILED -> authMessage = msgAuthFailed
+        }
     }
 
     val exportLauncher = rememberLauncherForActivityResult(CreateDocumentContract) { uri ->
@@ -145,6 +190,17 @@ fun SettingsScreen(
                     modifier = Modifier.padding(horizontal = 0.dp),
                 )
             }
+            authMessage?.let { message ->
+                item {
+                    QscCard {
+                        Text(
+                            message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
             item {
                 SectionHeader(str("Network"))
                 Spacer(Modifier.height(8.dp))
@@ -153,13 +209,13 @@ fun SettingsScreen(
                         value = endpointText,
                         onValueChange = { endpointText = it },
                         label = { Text(str("Node gRPC endpoint")) },
-                        placeholder = { Text("host:19009") },
+                        placeholder = { Text("grpcs://node.example.com:19009") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(10.dp))
                     Button(
-                        onClick = { viewModel.saveEndpoint(endpointText) },
+                        onClick = { authenticate(SensitiveAction.ENDPOINT_CHANGE) },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Icon(Icons.Outlined.Save, contentDescription = null, modifier = Modifier.height(16.dp))
@@ -181,10 +237,32 @@ fun SettingsScreen(
                         color = QscMuted,
                     )
                     Spacer(Modifier.height(8.dp))
+                    if (EndpointSecurity.isTlsEndpoint(endpointText)) {
+                        Text(
+                            str("TLS endpoint (grpcs://). The node must present a valid certificate for this hostname; there is no plaintext fallback. https:// is not accepted for the node endpoint."),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = QscGold,
+                        )
+                        if (EndpointSecurity.isIpLiteral(endpointText)) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                str("Warning: this is an IP address. TLS certificates are normally issued for a hostname, so verification will likely fail. Use the node's DNS name with grpcs://."),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    } else {
+                        Text(
+                            str("Plaintext endpoint: this connection is not encrypted and the node is not authenticated. Anyone on the network path (public Wi-Fi, ISP, router) can see your address and transactions and impersonate the node. Prefer grpcs://your-node-hostname:19009 with a valid TLS certificate. Cleartext traffic is disabled in the app manifest, so a plaintext endpoint may simply fail to connect."),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
                     Text(
-                        str("This node connection is not encrypted. Do not use it on public Wi-Fi."),
+                        str("Current endpoint: %s", state.endpoint),
                         style = MaterialTheme.typography.labelSmall,
-                        color = QscGold,
+                        color = QscMuted,
                     )
                 }
             }
@@ -235,14 +313,7 @@ fun SettingsScreen(
                     Spacer(Modifier.height(14.dp))
                     if (entry.mnemonic != null) {
                         OutlinedButton(
-                            onClick = {
-                                val intent = if (keyguard?.isDeviceSecure == true) {
-                                    keyguard.createConfirmDeviceCredentialIntent(unlockTitle, null)
-                                } else {
-                                    null
-                                }
-                                if (intent != null) phraseUnlockLauncher.launch(intent) else showPhrase = true
-                            },
+                            onClick = { authenticate(SensitiveAction.REVEAL_PHRASE) },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(str("Show recovery phrase"))
@@ -250,12 +321,7 @@ fun SettingsScreen(
                         Spacer(Modifier.height(8.dp))
                     }
                     OutlinedButton(
-                        onClick = {
-                            passphrase = ""
-                            confirmPassphrase = ""
-                            exportError = null
-                            showExport = true
-                        },
+                        onClick = { authenticate(SensitiveAction.EXPORT) },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.height(17.dp))
@@ -272,7 +338,7 @@ fun SettingsScreen(
                         Text(str("Sign out"))
                     }
                     Spacer(Modifier.height(8.dp))
-                    TextButton(onClick = { showErase = true }) {
+                    TextButton(onClick = { authenticate(SensitiveAction.ERASE) }) {
                         Icon(
                             Icons.Outlined.DeleteOutline,
                             contentDescription = null,
@@ -323,12 +389,16 @@ fun SettingsScreen(
 
     if (showExport) {
         AlertDialog(
-            onDismissRequest = { showExport = false },
+            onDismissRequest = {
+                showExport = false
+                passphrase = ""
+                confirmPassphrase = ""
+            },
             title = { Text(str("Export encrypted backup")) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        str("The file is a QSC wallet.json. The same passphrase opens it in the node CLI or the web wallet."),
+                        str("The file is a QSC wallet.json encrypted under this passphrase. Anyone with the file can try passphrases offline, so use a long, unique passphrase of at least 12 characters and store the file offline."),
                         style = MaterialTheme.typography.bodyMedium,
                         color = QscMuted,
                     )
@@ -338,7 +408,7 @@ fun SettingsScreen(
                             passphrase = it
                             exportError = null
                         },
-                        label = { Text(str("Passphrase (8+ characters)")) },
+                        label = { Text(str("Passphrase (12+ characters)")) },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -365,11 +435,18 @@ fun SettingsScreen(
                 TextButton(
                     onClick = {
                         when {
-                            passphrase.length < 8 -> exportError = shortPassText
+                            passphrase.length < EXPORT_MIN_PASSPHRASE_LENGTH -> exportError = shortPassText
                             passphrase != confirmPassphrase -> exportError = mismatchText
                             else -> scope.launch {
                                 try {
-                                    val json = viewModel.buildExport(passphrase.toCharArray())
+                                    val chars = passphrase.toCharArray()
+                                    val json = try {
+                                        viewModel.buildExport(chars)
+                                    } finally {
+                                        chars.fill('\u0000')
+                                        passphrase = ""
+                                        confirmPassphrase = ""
+                                    }
                                     pendingJson = json
                                     showExport = false
                                     val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
@@ -382,7 +459,15 @@ fun SettingsScreen(
                     },
                 ) { Text(str("Export")) }
             },
-            dismissButton = { TextButton(onClick = { showExport = false }) { Text(str("Cancel")) } },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showExport = false
+                        passphrase = ""
+                        confirmPassphrase = ""
+                    },
+                ) { Text(str("Cancel")) }
+            },
         )
     }
 
@@ -426,6 +511,59 @@ fun SettingsScreen(
                 ) { Text(str("Erase"), color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = { TextButton(onClick = { showErase = false }) { Text(str("Cancel")) } },
+        )
+    }
+
+    pendingNoLockAction?.let { action ->
+        AlertDialog(
+            onDismissRequest = { pendingNoLockAction = null },
+            title = { Text(str("No device lock is set")) },
+            text = {
+                Text(
+                    str("This device has no PIN, pattern, password or biometric lock, so this action cannot be authenticated. Anyone holding this phone can do it. Set a device lock in Android Settings."),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingNoLockAction = null
+                        performAction(action)
+                    },
+                ) { Text(str("I understand, continue")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingNoLockAction = null }) { Text(str("Cancel")) }
+            },
+        )
+    }
+
+    if (showPlaintextEndpointWarning) {
+        AlertDialog(
+            onDismissRequest = { showPlaintextEndpointWarning = false },
+            title = { Text(str("Use a plaintext node endpoint?")) },
+            text = {
+                Text(
+                    str(
+                        "Endpoint %s is not encrypted (no grpcs:// TLS). Anyone on the network path can " +
+                            "impersonate this node, see your address and transactions, and feed the app " +
+                            "false balances and history. Cleartext traffic is disabled in the app, so " +
+                            "this endpoint may not connect at all. Use grpcs://your-node-hostname:19009 " +
+                            "with a valid TLS certificate instead.",
+                        endpointText.trim(),
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showPlaintextEndpointWarning = false
+                        viewModel.saveEndpoint(endpointText.trim(), plaintextAcknowledged = true)
+                    },
+                ) { Text(str("Save plaintext endpoint anyway")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPlaintextEndpointWarning = false }) { Text(str("Cancel")) }
+            },
         )
     }
 }

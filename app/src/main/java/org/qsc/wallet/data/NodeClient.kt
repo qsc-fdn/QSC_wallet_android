@@ -6,6 +6,7 @@ import io.grpc.StatusRuntimeException
 import io.grpc.okhttp.OkHttpChannelBuilder
 import org.qsc.wallet.core.Hex
 import org.qsc.wallet.core.QscAddress
+import org.qsc.wallet.core.TransactionCodec
 import org.qsc.wallet.proto.GetAddressStateReq
 import org.qsc.wallet.proto.GetBlockByNumberReq
 import org.qsc.wallet.proto.GetNodeStateReq
@@ -16,6 +17,7 @@ import org.qsc.wallet.proto.PushTransactionReq
 import org.qsc.wallet.proto.Transaction
 import org.qsc.wallet.proto.TransferCoinsReq
 import java.io.Closeable
+import java.math.BigInteger
 import java.util.concurrent.TimeUnit
 
 data class NodeStatus(
@@ -46,6 +48,12 @@ data class HistoryItem(
     val confirmations: Long,
 )
 
+/** History plus whether it is known complete; partial is never passed off as complete. */
+data class HistoryResult(
+    val items: List<HistoryItem>,
+    val complete: Boolean,
+)
+
 data class PushOutcome(
     val submitted: Boolean,
     val code: String,
@@ -53,11 +61,29 @@ data class PushOutcome(
     val txHash: String,
 )
 
-class NodeClient(endpoint: NodeEndpoint) : Closeable {
-    private val channel: ManagedChannel = OkHttpChannelBuilder.forAddress(endpoint.host, endpoint.port)
-        .usePlaintext()
-        .maxInboundMessageSize(64 * 1024 * 1024)
-        .build()
+/**
+ * gRPC client for one node endpoint. Transport security comes from the
+ * endpoint: grpcs:// uses TLS with system trust and hostname verification;
+ * plaintext is only used for an explicitly acknowledged grpc:// (or
+ * acknowledged bare) endpoint — an unacknowledged plaintext endpoint is
+ * refused here as well as in the repository, so no code path can silently
+ * fall back to cleartext.
+ *
+ * All node-reported uint64 values are range-checked: a value that does not
+ * fit a non-negative Long is an error, never a wrapped/negative amount.
+ * Errors propagate to the caller; nothing is masked as zero/empty here.
+ */
+class NodeClient(private val endpoint: NodeEndpoint) : Closeable {
+    private val channel: ManagedChannel = run {
+        require(!endpoint.requiresPlaintextAcknowledgement) {
+            "this node connection is unencrypted. Confirm the insecure-connection " +
+                "warning in Settings, or use a grpcs:// endpoint."
+        }
+        val builder = OkHttpChannelBuilder.forAddress(endpoint.host, endpoint.port)
+            .maxInboundMessageSize(64 * 1024 * 1024)
+        if (endpoint.useTls) builder.useTransportSecurity() else builder.usePlaintext()
+        builder.build()
+    }
     private val stub: PublicAPIGrpc.PublicAPIBlockingStub =
         PublicAPIGrpc.newBlockingStub(channel)
 
@@ -66,9 +92,9 @@ class NodeClient(endpoint: NodeEndpoint) : Closeable {
             .getNodeState(GetNodeStateReq.getDefaultInstance())
             .info
         return NodeStatus(
-            height = info.blockHeight,
-            finalizedHeight = info.finalizedHeight,
-            baseFee = info.baseFee,
+            height = checkedUint64(info.blockHeight, "block height"),
+            finalizedHeight = checkedUint64(info.finalizedHeight, "finalized height"),
+            baseFee = checkedUint64(info.baseFee, "base fee"),
             synced = info.stateValue == org.qsc.wallet.proto.NodeInfo.State.SYNCED_VALUE,
             version = info.version,
             networkId = info.networkId,
@@ -85,16 +111,21 @@ class NodeClient(endpoint: NodeEndpoint) : Closeable {
             .getOptimizedAddressState(request)
             .state
         return AccountState(
-            balance = state.balance,
-            staked = state.stakedBalance,
-            unbonding = state.unbondingBalance,
-            unbondingHeight = state.unbondingHeight,
-            pendingReward = state.pendingReward,
-            nonce = state.nonce,
-            transactionCount = state.transactionHashCount,
+            balance = checkedUint64(state.balance, "balance"),
+            staked = checkedUint64(state.stakedBalance, "staked balance"),
+            unbonding = checkedUint64(state.unbondingBalance, "unbonding balance"),
+            unbondingHeight = checkedUint64(state.unbondingHeight, "unbonding height"),
+            pendingReward = checkedUint64(state.pendingReward, "pending reward"),
+            nonce = checkedUint64(state.nonce, "nonce"),
+            transactionCount = checkedUint64(state.transactionHashCount, "transaction count"),
         )
     }
 
+    /**
+     * The chain_id the node claims (genesis prev-header hash || genesis
+     * header hash). Untrusted: callers must compare it against the pinned
+     * mainnet chain_id (TransactionCodec.verifyChainId) before signing.
+     */
     fun chainId(): ByteArray {
         val block = stub.withDeadlineAfter(TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .getBlockByNumber(GetBlockByNumberReq.newBuilder().setBlockNumber(0).build())
@@ -106,6 +137,8 @@ class NodeClient(endpoint: NodeEndpoint) : Closeable {
     }
 
     fun prepareTransfer(publicKey: ByteArray, to: ByteArray, amountShor: Long, feeShor: Long): Transaction {
+        require(amountShor > 0) { "enter an amount greater than zero" }
+        require(feeShor >= 0) { "the fee cannot be negative" }
         val request = TransferCoinsReq.newBuilder()
             .addAddressesTo(ByteString.copyFrom(to))
             .addAmounts(amountShor)
@@ -130,90 +163,154 @@ class NodeClient(endpoint: NodeEndpoint) : Closeable {
         )
     }
 
-    fun history(address: ByteArray, limit: Int = 20): List<HistoryItem> {
+    fun history(address: ByteArray, limit: Int = 20): List<HistoryItem> =
+        historyResult(address, limit).items
+
+    fun historyResult(address: ByteArray, limit: Int = 20): HistoryResult {
+        var complete = true
         val details = try {
             historyPage(address, limit, page = 1)
         } catch (e: StatusRuntimeException) {
             // The node fails the whole page when one stored transaction has no
-            // metadata. Read the items one by one and skip the bad records.
+            // metadata. Read the items one by one; records that still fail
+            // make the result explicitly incomplete rather than silently
+            // presenting partial history as complete.
             if (e.status.code != io.grpc.Status.Code.UNKNOWN &&
                 e.status.code != io.grpc.Status.Code.INTERNAL
             ) {
                 throw e
             }
-            historyOneByOne(address, limit)
+            val oneByOne = historyOneByOne(address, limit)
+            complete = oneByOne.complete
+            oneByOne.details
         }
-        return details.mapNotNull { detail -> toHistory(detail, address) }
+        val items = ArrayList<HistoryItem>(details.size)
+        for (detail in details) {
+            val item = toHistory(detail, address)
+            if (item == null) complete = false else items += item
+        }
+        return HistoryResult(items, complete)
     }
 
-    private fun historyPage(address: ByteArray, limit: Int, page: Int): List<GetTransactionResp> {
+    /**
+     * True if a transaction with [txHashHex] (the locally computed hash)
+     * appears in the address history the node reports. Used for inclusion
+     * confirmation after a send; errors propagate so the caller can keep
+     * polling until its deadline instead of treating failure as absence.
+     */
+    fun hasTransaction(address: ByteArray, txHashHex: String, limit: Int = 50): Boolean {
+        val wanted = txHashHex.trim().removePrefix("0x").lowercase()
+        val details = try {
+            historyPage(address, limit, page = 1, timeoutSeconds = ITEM_TIMEOUT_SECONDS)
+        } catch (e: StatusRuntimeException) {
+            if (e.status.code != io.grpc.Status.Code.UNKNOWN &&
+                e.status.code != io.grpc.Status.Code.INTERNAL
+            ) {
+                throw e
+            }
+            historyOneByOne(address, limit).details
+        }
+        return details.any { detail ->
+            Hex.encode(detail.tx.transactionHash.toByteArray()) == wanted
+        }
+    }
+
+    private fun historyPage(
+        address: ByteArray,
+        limit: Int,
+        page: Int,
+        timeoutSeconds: Long = TIMEOUT_SECONDS,
+    ): List<GetTransactionResp> {
         // The node counts pages from 1. Page 0 returns an empty list.
         val request = GetTransactionsByAddressReq.newBuilder()
             .setAddress(ByteString.copyFrom(address))
             .setItemPerPage(limit.toLong())
             .setPageNumber(page.toLong())
             .build()
-        return stub.withDeadlineAfter(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        return stub.withDeadlineAfter(timeoutSeconds, TimeUnit.SECONDS)
             .getTransactionsByAddress(request)
             .transactionsDetailList
     }
 
-    private fun historyOneByOne(address: ByteArray, limit: Int): List<GetTransactionResp> {
+    private data class OneByOne(val details: List<GetTransactionResp>, val complete: Boolean)
+
+    private fun historyOneByOne(address: ByteArray, limit: Int): OneByOne {
         val details = ArrayList<GetTransactionResp>(limit)
+        var complete = true
+        var successes = 0
+        var firstFailure: StatusRuntimeException? = null
         for (page in 1..limit) {
-            val one = try {
+            try {
                 val request = GetTransactionsByAddressReq.newBuilder()
                     .setAddress(ByteString.copyFrom(address))
                     .setItemPerPage(1)
                     .setPageNumber(page.toLong())
                     .build()
-                stub.withDeadlineAfter(ITEM_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                val one = stub.withDeadlineAfter(ITEM_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                     .getTransactionsByAddress(request)
                     .transactionsDetailList
+                successes++
+                if (one.isEmpty()) break
+                details.addAll(one)
             } catch (e: StatusRuntimeException) {
+                if (firstFailure == null) firstFailure = e
                 if (e.status.code == io.grpc.Status.Code.UNAVAILABLE ||
                     e.status.code == io.grpc.Status.Code.DEADLINE_EXCEEDED
                 ) {
+                    // Transport is gone; further pages will fail the same way.
+                    complete = false
                     break
                 }
-                continue
-            } catch (_: Exception) {
-                continue
+                complete = false
             }
-            details.addAll(one)
         }
-        return details
+        // If every page failed this is an outage, not an empty history.
+        val failure = firstFailure
+        if (successes == 0 && failure != null) throw failure
+        return OneByOne(details, complete)
     }
 
     private fun toHistory(detail: GetTransactionResp, address: ByteArray): HistoryItem? {
         val tx = detail.tx
         if (!tx.hasTransfer()) return null
         val tos = tx.transfer.addrsToList
+        if (tos.size != tx.transfer.amountsCount) return null
         val index = tos.indexOfFirst { it.toByteArray().contentEquals(address) }
         val incoming = index >= 0
-        val amount = if (incoming) {
-            tos.withIndex()
-                .filter { it.value.toByteArray().contentEquals(address) }
-                .sumOf { tx.transfer.getAmounts(it.index) }
-        } else {
-            tx.transfer.amountsList.sum()
+        var amount = BigInteger.ZERO
+        for (i in tos.indices) {
+            if (!incoming || tos[i].toByteArray().contentEquals(address)) {
+                amount += TransactionCodec.unsignedValue(tx.transfer.getAmounts(i))
+            }
+        }
+        if (amount > BigInteger.valueOf(Long.MAX_VALUE)) {
+            throw IllegalStateException("the node returned a history amount out of range")
         }
         val counterpartyBytes = if (incoming) {
-            detail.addrFrom.toByteArray().takeIf { it.isNotEmpty() }
-                ?: QscAddress.fromPublicKey(tx.publicKey.toByteArray())
+            detail.addrFrom.toByteArray().takeIf { it.size == QscAddress.ADDRESS_BYTES }
+                ?: tx.publicKey.toByteArray()
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { QscAddress.fromPublicKey(it) }
         } else {
-            tos.firstOrNull()?.toByteArray()
+            tos.firstOrNull()?.toByteArray()?.takeIf { it.size == QscAddress.ADDRESS_BYTES }
         }
         val hash = Hex.encode(tx.transactionHash.toByteArray())
         if (hash.isBlank()) return null
         return HistoryItem(
             txHash = hash,
             incoming = incoming,
-            amountShor = amount,
+            amountShor = amount.toLong(),
             counterparty = counterpartyBytes?.let { QscAddress.toQString(it) } ?: "",
-            timestampSeconds = detail.timestamp,
-            confirmations = detail.confirmations,
+            timestampSeconds = checkedUint64(detail.timestamp, "history timestamp"),
+            confirmations = checkedUint64(detail.confirmations, "confirmations"),
         )
+    }
+
+    private fun checkedUint64(value: Long, what: String): Long {
+        if (value < 0) {
+            throw IllegalStateException("the node returned a $what out of range")
+        }
+        return value
     }
 
     override fun close() {
