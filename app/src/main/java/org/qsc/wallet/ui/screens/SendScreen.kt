@@ -118,13 +118,14 @@ fun SendScreen(state: WalletUiState, viewModel: WalletViewModel, onBack: () -> U
     val msgFeeCap = str("Enter a valid fee cap, or refresh so the network minimum fee is known.")
     val msgFeeCapLow = str("The fee cap is below the estimated network minimum fee. Raise the cap or the fee.")
     val msgUnknownOutcome = str("A previous transaction outcome is unknown. Check your history before sending again.")
+    val msgSelf = str("The recipient is the sending address.")
 
     fun validationError(): String? {
         if (state.submitUnknown != null) return msgUnknownOutcome
         if (!state.balanceKnown) return msgBalanceUnknown
         if (!QscAddress.isValid(recipient)) return msgAddress
         if (recipient.equals(entry.address, ignoreCase = true)) {
-            return str("The recipient is the sending address.")
+            return msgSelf
         }
         val amount = amountShor ?: return msgAmount
         if (amount <= 0) return msgZero

@@ -42,11 +42,14 @@ class WalletCoreTest {
         assertEquals(64, tx.transfer.addrsToList[0].size())
         assertEquals(1312, tx.publicKey.size())
 
-        val chainId = Hex.decode("ab".repeat(72))
-        assertEquals(
-            "07e4203923fe3eb22c7219b7138cc3d93a4cd78265579cedf747d3437bb17896",
-            Hex.encode(TransactionCodec.signableHash(tx, chainId)),
-        )
+        // Version 1 envelopes are refused: only v2 is signed (see PR #1).
+        var refused = false
+        try {
+            TransactionCodec.signableHash(tx, TransactionCodec.mainnetChainId)
+        } catch (_: IllegalArgumentException) {
+            refused = true
+        }
+        assertTrue(refused)
     }
 
     @Test
@@ -54,7 +57,7 @@ class WalletCoreTest {
         val key = WalletCrypto.generate(SignatureScheme.ML_DSA_44)
         val recipient = ByteArray(64) { 0x22 }
         val prepared = Transaction.newBuilder()
-            .setVersion(1)
+            .setVersion(2)
             .setFee(100)
             .setPublicKey(ByteString.copyFrom(key.publicKey))
             .setTransfer(
@@ -63,14 +66,14 @@ class WalletCoreTest {
                     .addAmounts(5000),
             )
             .build()
-        val chainId = Hex.decode("cd".repeat(72))
+        val chainId = TransactionCodec.mainnetChainId
         val signed = TransactionCodec.finalize(
             prepared = prepared,
             chainId = chainId,
             nonce = 9,
             scheme = SignatureScheme.ML_DSA_44,
             secretKey = key.secretKey,
-            version = TransactionCodec.VERSION_SHA256,
+            version = TransactionCodec.VERSION_KECCAK512,
         )
 
         val signature = signed.signature.toByteArray()
@@ -89,7 +92,7 @@ class WalletCoreTest {
         assertEquals(2, TransactionCodec.versionAt(3200))
         val key = WalletCrypto.generate(SignatureScheme.ML_DSA_44)
         val prepared = Transaction.newBuilder()
-            .setVersion(1)
+            .setVersion(2)
             .setFee(100)
             .setPublicKey(ByteString.copyFrom(key.publicKey))
             .setTransfer(
@@ -98,7 +101,7 @@ class WalletCoreTest {
                     .addAmounts(5000),
             )
             .build()
-        val chainId = Hex.decode("cd".repeat(72))
+        val chainId = TransactionCodec.mainnetChainId
         val signed = TransactionCodec.finalize(
             prepared = prepared,
             chainId = chainId,

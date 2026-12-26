@@ -84,7 +84,7 @@ class DerivationVectorsTest {
         assertTrue(empty.endsWith("d399480840"))
         val trezor = Hex.encode(Bip39.mnemonicToSeed(phrase, "TREZOR"))
         assertTrue(trezor.startsWith("bda85446c6841370"))
-        assertTrue(trezor.endsWith("2f92fcc8"))
+        assertTrue(trezor.endsWith("8f92fcc8"))
     }
 
     @Test
