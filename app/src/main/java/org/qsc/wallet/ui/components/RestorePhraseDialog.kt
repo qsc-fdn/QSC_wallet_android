@@ -1,5 +1,6 @@
 package org.qsc.wallet.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,6 +16,8 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -40,6 +43,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
@@ -65,6 +69,7 @@ import org.qsc.wallet.ui.theme.QscSurfaceHigh
 import org.qsc.wallet.ui.theme.QscText
 import java.util.Locale
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun RestorePhraseDialog(
     onDismiss: () -> Unit,
@@ -72,20 +77,39 @@ fun RestorePhraseDialog(
 ) {
     var words by remember { mutableStateOf(List(Bip39.WORD_COUNT) { "" }) }
     var active by remember { mutableStateOf(-1) }
+    var focusedWord by remember { mutableStateOf(-1) }
     var focusTarget by remember { mutableStateOf<Int?>(null) }
+    var focusPassphrase by remember { mutableStateOf(false) }
     var scheme by remember { mutableStateOf(SignatureScheme.ML_DSA_44) }
     var indexText by remember { mutableStateOf("0") }
     var passphrase by remember { mutableStateOf("") }
     val focusRequesters = remember { List(Bip39.WORD_COUNT) { FocusRequester() } }
+    val passphraseFocus = remember { FocusRequester() }
+    val passphraseBringIntoView = remember { BringIntoViewRequester() }
     val texts = LocalTexts.current
 
-    LaunchedEffect(focusTarget) {
+    LaunchedEffect(focusTarget, focusPassphrase) {
+        if (focusPassphrase) {
+            // Bring the field into view first. Do not change the effect key
+            // before this suspends: a key change cancels the effect, so the
+            // requestFocus below would never run.
+            passphraseBringIntoView.bringIntoView()
+            passphraseFocus.requestFocus()
+            focusPassphrase = false
+            return@LaunchedEffect
+        }
         val target = focusTarget ?: return@LaunchedEffect
-        focusTarget = null
         focusRequesters[target].requestFocus()
+        focusTarget = null
     }
 
     fun advance(from: Int) {
+        if (from >= Bip39.WORD_COUNT - 1) {
+            // After the last word, move to the passphrase field when all
+            // 24 words are valid BIP39 words.
+            if (words.all { Bip39.isWord(it) }) focusPassphrase = true
+            return
+        }
         val nextEmpty = (from + 1 until Bip39.WORD_COUNT).firstOrNull { words[it].isBlank() }
         val next = nextEmpty ?: ((from + 1) until Bip39.WORD_COUNT).firstOrNull()
         if (next != null) focusTarget = next
@@ -150,7 +174,12 @@ fun RestorePhraseDialog(
     val index = if (indexText.isBlank()) 0L else indexText.trim().toLongOrNull()
     val indexOk = index != null && index in 0..Bip39Derivation.MAX_INDEX
     val activeCandidates = if (active in words.indices) candidatesFor(words[active]) else emptyList()
-    val activeHasText = active in words.indices && words[active].isNotBlank()
+    // Show the suggestion panel only while a word box has focus and its text
+    // is not yet a complete BIP39 word. A complete word needs no suggestion,
+    // and after the last word focus moves to the passphrase field, so the
+    // panel closes and does not cover the form or the Restore button.
+    val activeHasText = focusedWord == active && active in words.indices &&
+        words[active].isNotBlank() && !Bip39.isWord(words[active])
     val statusText = when {
         firstInvalid >= 0 -> texts.get("Word %d is not in the BIP39 word list.", firstInvalid + 1)
         filled < Bip39.WORD_COUNT -> texts.get("%d of 24 words", filled)
@@ -166,7 +195,10 @@ fun RestorePhraseDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
         Scaffold(
             containerColor = QscBackground,
@@ -202,7 +234,11 @@ fun RestorePhraseDialog(
                                     number = position,
                                     word = words[position],
                                     active = active == position,
-                                    onFocus = { active = position },
+                                    onFocus = {
+                                        active = position
+                                        focusedWord = position
+                                    },
+                                    onBlur = { if (focusedWord == position) focusedWord = -1 },
                                     onChange = { updateWord(position, it) },
                                     onCommit = { commitWord(position) },
                                     focusRequester = focusRequesters[position],
@@ -251,13 +287,18 @@ fun RestorePhraseDialog(
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("passphrase")
+                            .bringIntoViewRequester(passphraseBringIntoView)
+                            .focusRequester(passphraseFocus),
                     )
                 }
 
                 if (activeHasText) {
                     Column(
                         Modifier
+                            .testTag("suggestions")
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp)
                             .clip(RoundedCornerShape(12.dp))
@@ -308,6 +349,7 @@ fun RestorePhraseDialog(
                     },
                     enabled = phraseReady && indexOk,
                     modifier = Modifier
+                        .testTag("restore")
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 10.dp)
                         .height(50.dp),
@@ -323,6 +365,7 @@ private fun WordBox(
     word: String,
     active: Boolean,
     onFocus: () -> Unit,
+    onBlur: () -> Unit,
     onChange: (String) -> Unit,
     onCommit: () -> Unit,
     focusRequester: FocusRequester,
@@ -358,8 +401,11 @@ private fun WordBox(
             onValueChange = onChange,
             modifier = Modifier
                 .weight(1f)
+                .testTag("word-$number")
                 .focusRequester(focusRequester)
-                .onFocusChanged { if (it.isFocused) onFocus() },
+                .onFocusChanged {
+                    if (it.isFocused) onFocus() else onBlur()
+                },
             singleLine = true,
             textStyle = TextStyle(
                 color = QscText,

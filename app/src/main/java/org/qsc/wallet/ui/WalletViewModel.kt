@@ -12,6 +12,7 @@ import kotlinx.coroutines.withContext
 import org.qsc.wallet.core.SignatureScheme
 import org.qsc.wallet.core.WalletEntry
 import org.qsc.wallet.data.HistoryItem
+import org.qsc.wallet.data.SendRefusedException
 import org.qsc.wallet.data.SendResult
 import org.qsc.wallet.data.SendStatus
 import org.qsc.wallet.data.WalletRepository
@@ -96,12 +97,14 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
         }
         // A stored wallet starts locked. The vault is not decrypted into UI
         // state until the user passes device-credential authentication
-        // (unlock()); "signed out" is just a stronger form of locked.
+        // (unlock()). A wallet the user signed out of shows the onboarding
+        // "Open saved wallet" card instead of the lock screen.
+        val signedOut = repository.isSignedOut()
         _state.update {
             it.copy(
                 storedWallet = true,
-                signedOut = repository.isSignedOut(),
-                locked = true,
+                signedOut = signedOut,
+                locked = !signedOut,
                 restoring = false,
             )
         }
@@ -311,6 +314,16 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
 
     fun refresh(showSpinner: Boolean = true) {
         if (_state.value.wallet == null || _state.value.locked) return
+        // An unconfirmed plaintext endpoint must not be used yet. The UI
+        // asks for the one-time confirmation instead of showing a connection
+        // error. No request is made before the user confirms.
+        val target = repository.endpoint()
+        if (target.requiresPlaintextAcknowledgement) {
+            _state.update {
+                it.copy(endpoint = target.toString(), error = null, loading = false)
+            }
+            return
+        }
         viewModelScope.launch {
             if (showSpinner) _state.update { it.copy(loading = true) }
             try {
@@ -438,9 +451,11 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
                 refresh(showSpinner = false)
             } catch (e: Exception) {
                 val message = messageOf(e)
-                if (looksLikeLocalValidationError(message) &&
-                    !looksLikeUnknownSubmitOutcome(message)
-                ) {
+                // Only transport/outcome failures after the push are unknown.
+                // A typed SendRefusedException means nothing was submitted
+                // (refused before signing, or explicitly rejected by the
+                // node), so it is a normal error the user can correct.
+                if (e is SendRefusedException) {
                     _state.update { it.copy(error = message) }
                 } else {
                     // The transaction may already be on chain. Do not present
@@ -480,6 +495,19 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
         return withContext(Dispatchers.IO) { repository.exportWallet(passphrase) }
     }
 
+    /** User confirmed the plaintext-connection warning once. */
+    fun acknowledgePlaintextEndpoint() {
+        repository.acknowledgePlaintextEndpoint()
+        _state.update {
+            it.copy(
+                endpoint = repository.endpoint().toString(),
+                error = null,
+                balanceError = null,
+            )
+        }
+        refresh()
+    }
+
     fun saveEndpoint(input: String, plaintextAcknowledged: Boolean = false) {
         if (_state.value.locked && _state.value.storedWallet) {
             _state.update { it.copy(error = t("The wallet is locked. Unlock it first.")) }
@@ -504,12 +532,14 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
     fun signOut() {
         pendingWallet = null
         repository.signOut()
+        // Signed out is not locked: WalletRoot shows the onboarding screen
+        // with the "Open saved wallet" card, and opening it authenticates.
         _state.value = WalletUiState(
             endpoint = repository.endpoint().toString(),
             language = repository.language(),
             storedWallet = repository.hasWallet(),
             signedOut = true,
-            locked = repository.hasWallet(),
+            locked = false,
             notice = repository.texts().get("You are signed out. The wallet stays on this device."),
         )
     }

@@ -1,6 +1,7 @@
 package org.qsc.wallet.ui
 
 import org.qsc.wallet.core.SignatureScheme
+import java.util.Base64
 
 /**
  * Pure, UI-side security helpers. They deliberately depend only on the
@@ -37,6 +38,14 @@ object EndpointSecurity {
     fun isPlaintextEndpoint(endpoint: String): Boolean =
         endpoint.isNotBlank() && !isTlsEndpoint(endpoint)
 
+    /** True when the plaintext endpoint was explicitly confirmed (grpc://). */
+    fun isAcknowledgedPlaintextEndpoint(endpoint: String): Boolean =
+        endpoint.trim().lowercase().startsWith("grpc://")
+
+    /** Plaintext endpoint that still needs the one-time confirmation. */
+    fun needsPlaintextAcknowledgement(endpoint: String): Boolean =
+        isPlaintextEndpoint(endpoint) && !isAcknowledgedPlaintextEndpoint(endpoint)
+
     /** Host part of `scheme://host:port`, `[ipv6]:port` or `host:port`. */
     fun hostPart(endpoint: String): String {
         var text = endpoint.trim()
@@ -71,11 +80,14 @@ enum class ImportRisk {
     /** `encrypted: true` with a QSCW2 payload: the expected format. */
     ENCRYPTED_QSCW2,
 
+    /** `encrypted: true` with a QSCW4 (scrypt) payload: the node's current format. */
+    ENCRYPTED_QSCW4,
+
     /** Secret key / mnemonic readable in the file as-is. */
     PLAINTEXT,
 
     /**
-     * Encrypted, but the payload is not QSCW2: this is the legacy
+     * Encrypted, but the payload is not QSCW2/QSCW4: this is the legacy
      * unauthenticated AES-CTR format (key = SHA-256(passphrase), no salt,
      * no integrity), or an unknown format the core may mis-handle.
      */
@@ -84,41 +96,61 @@ enum class ImportRisk {
     /** QSCW3 payload: explicitly unsupported; must not be treated as legacy. */
     UNSUPPORTED_QSCW3,
 
-    /** QSCW4 payload (node scrypt format): support depends on core. */
-    QSCW4,
-
     UNKNOWN,
 }
 
 data class ImportAssessment(val risk: ImportRisk) {
-    /** Anything other than a plain QSCW2 import needs an explicit warning. */
-    val requiresWarning: Boolean get() = risk != ImportRisk.ENCRYPTED_QSCW2
+    /** Anything other than a QSCW2/QSCW4 import needs an explicit warning. */
+    val requiresWarning: Boolean
+        get() = risk != ImportRisk.ENCRYPTED_QSCW2 && risk != ImportRisk.ENCRYPTED_QSCW4
 }
 
 object ImportRiskClassifier {
-    // Base64 prefixes of the payload magics: "QSCW2" -> UVNDVzI, etc.
-    private const val QSCW2_B64 = "UVNDVzI"
-    private const val QSCW3_B64 = "UVNDVzM"
-    private const val QSCW4_B64 = "UVNDVzQ"
+    private val encryptedTrue = Regex("\"encrypted\"\\s*:\\s*true")
+    private val encryptedFalse = Regex("\"encrypted\"\\s*:\\s*false")
+    private val hexSeedField = Regex("\"hexseed\"\\s*:\\s*\"([0-9a-fA-F]{64,})\"")
+    private val mnemonicField = Regex("\"mnemonic\"\\s*:\\s*\"([a-z]+(?: [a-z]+){11,})\"")
 
-    private val encryptedTrue = Regex(""""encrypted"\s*:\s*true""")
-    private val encryptedFalse = Regex(""""encrypted"\s*:\s*false""")
-    private val hexSeedField = Regex(""""hexseed"\s*:\s*"([0-9a-fA-F]{64,})"""")
-    private val mnemonicField = Regex(""""mnemonic"\s*:\s*"([a-z]+(?: [a-z]+){11,})"""")
+    // Base64 runs long enough to hold a payload. The magic is checked by
+    // decoding the first 5 bytes, because the base64 characters after the
+    // first 4 magic bytes depend on the salt (the 7th character changes), so
+    // a fixed prefix string would miss real payloads.
+    private val base64Run = Regex("[A-Za-z0-9+/]{16,}={0,2}")
+
+    private fun magicsIn(text: String): Set<String> {
+        val found = HashSet<String>()
+        for (match in base64Run.findAll(text)) {
+            val raw = try {
+                Base64.getDecoder().decode(match.value)
+            } catch (_: Exception) {
+                continue
+            }
+            if (raw.size >= 5) {
+                val head = String(raw, 0, 5, Charsets.US_ASCII)
+                if (head.startsWith("QSCW") && head[4].isDigit()) found += head
+            }
+        }
+        return found
+    }
 
     /**
-     * Heuristic classification of wallet-file text for the import warning
-     * dialog. This is intentionally conservative: when in doubt it warns.
-     * The authoritative format checks (including refusing QSCW3 instead of
-     * legacy-decrypting it) belong in core `WalletCipher`.
+     * Classification of wallet-file text for the import warning dialog. It
+     * decodes the payload magic, so QSCW2/QSCW3/QSCW4 are told apart reliably.
+     * This is a warning classifier, not the parser: the authoritative format
+     * checks (including refusing QSCW3 instead of legacy-decrypting it)
+     * belong in core `WalletCipher`.
      */
     fun classify(text: String): ImportAssessment {
+        val magics = magicsIn(text)
+        val qscw2 = "QSCW2" in magics
+        val qscw3 = "QSCW3" in magics
+        val qscw4 = "QSCW4" in magics
         val risk = when {
-            text.contains(QSCW3_B64) || text.contains("QSCW3") ->
+            qscw3 || text.contains("QSCW3") ->
                 ImportRisk.UNSUPPORTED_QSCW3
-            text.contains(QSCW4_B64) || text.contains("QSCW4") ->
-                ImportRisk.QSCW4
-            encryptedTrue.containsMatchIn(text) && text.contains(QSCW2_B64) ->
+            encryptedTrue.containsMatchIn(text) && qscw4 ->
+                ImportRisk.ENCRYPTED_QSCW4
+            encryptedTrue.containsMatchIn(text) && qscw2 ->
                 ImportRisk.ENCRYPTED_QSCW2
             encryptedTrue.containsMatchIn(text) ->
                 ImportRisk.LEGACY_OR_UNKNOWN_ENCRYPTED
@@ -126,7 +158,7 @@ object ImportRiskClassifier {
                 hexSeedField.containsMatchIn(text) ||
                 mnemonicField.containsMatchIn(text) ->
                 ImportRisk.PLAINTEXT
-            text.contains(QSCW2_B64) -> ImportRisk.LEGACY_OR_UNKNOWN_ENCRYPTED
+            qscw2 || qscw4 -> ImportRisk.LEGACY_OR_UNKNOWN_ENCRYPTED
             else -> ImportRisk.UNKNOWN
         }
         return ImportAssessment(risk)

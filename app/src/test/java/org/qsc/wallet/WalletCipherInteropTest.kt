@@ -1,5 +1,6 @@
 package org.qsc.wallet
 
+import org.bouncycastle.crypto.generators.SCrypt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -14,17 +15,16 @@ import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * QSCW2 interop (review H5): the web wallet writes QSCW2 at 600,000 PBKDF2
- * iterations with an NFKC-normalised passphrase; Android historically wrote
- * and read only 200,000 with no normalisation, so web exports could not be
- * imported on Android. Android must read BOTH, and new exports must be
- * readable at 600k (OWASP) by web/node.
+ * QSCW2/QSCW4 interop with the node (AESHelper.py) and the web wallet
+ * (wallet_crypto.js): both read QSCW2 at 200,000 PBKDF2 iterations only, so
+ * new exports must use 200,000. Android also reads the 600,000-iteration
+ * QSCW2 payloads from an unreleased native build (NFKC) and the 200,000 raw
+ * UTF-8 historical writers used. The node now exports QSCW4 (scrypt,
+ * N=2^15, r=8, p=1, raw UTF-8 passphrase), which Android can read; QSCW3
+ * and unknown QSCW* are refused as unsupported.
  *
  * Fixtures are constructed independently here (fixed salt/nonce), not via
  * WalletCipher.encrypt, so a format change cannot silently move both sides.
- *
- * Core now writes 600k and reads 600k/200k (NFKC, then raw), and refuses
- * QSCW3/QSCW4 as unsupported; these tests pin that behaviour.
  */
 class WalletCipherInteropTest {
 
@@ -79,7 +79,7 @@ class WalletCipherInteropTest {
     }
 
     @Test
-    fun readsWeb600kNfkcPayload() {
+    fun readsUnreleasedNative600kNfkcPayload() {
         val payload = qscw2Payload(600_000, passphrase, normalize = true)
         assertEquals(
             String(plaintext, Charsets.US_ASCII),
@@ -88,12 +88,14 @@ class WalletCipherInteropTest {
     }
 
     @Test
-    fun newExportsAreReadableAt600k() {
+    fun newExportsAreReadableByNodeAndWebAt200k() {
         val payload = WalletCipher.encrypt(plaintext, passphrase.toCharArray())
-        // Web/node read path at 600k must open a fresh Android export.
+        val raw = Base64.getDecoder().decode(payload)
+        assertEquals("QSCW2", String(raw.copyOfRange(0, 5), Charsets.US_ASCII))
+        // Node AESHelper.KDF_ITERATIONS and web wallet qsc_core.js: 200,000.
         assertEquals(
             String(plaintext, Charsets.US_ASCII),
-            String(decryptQscw2(payload, 600_000, passphrase), Charsets.US_ASCII),
+            String(decryptQscw2(payload, 200_000, passphrase), Charsets.US_ASCII),
         )
         // And Android must read its own export.
         assertEquals(
@@ -103,8 +105,29 @@ class WalletCipherInteropTest {
     }
 
     @Test
+    fun readsNodeQscw4ScryptPayload() {
+        // Node AESHelper.encrypt: QSCW4, SCrypt(N=2^15, r=8, p=1), raw UTF-8
+        // passphrase, magic as AAD. Fixture built independently of WalletCipher.
+        val key = SCrypt.generate(passphrase.toByteArray(Charsets.UTF_8), salt, 32_768, 8, 1, 32)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+        cipher.updateAAD("QSCW4".toByteArray(Charsets.US_ASCII))
+        val raw = "QSCW4".toByteArray(Charsets.US_ASCII) + salt + nonce + cipher.doFinal(plaintext)
+        val payload = Base64.getEncoder().encodeToString(raw)
+        val decrypted = WalletCipher.decryptDetailed(payload, passphrase.toCharArray())
+        assertEquals("QSCW4", decrypted.format)
+        assertEquals(String(plaintext, Charsets.US_ASCII), String(decrypted.plaintext, Charsets.US_ASCII))
+        try {
+            WalletCipher.decrypt(payload, "wrong passphrase".toCharArray())
+            fail("wrong passphrase must not decrypt a QSCW4 payload")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+    }
+
+    @Test
     fun wrongPassphraseIsRejected() {
-        val payload = qscw2Payload(600_000, passphrase, normalize = true)
+        val payload = qscw2Payload(200_000, passphrase, normalize = true)
         try {
             WalletCipher.decrypt(payload, "wrong passphrase".toCharArray())
             fail("wrong passphrase must not decrypt a QSCW2 payload")

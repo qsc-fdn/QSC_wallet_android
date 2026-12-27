@@ -42,6 +42,14 @@ data class RemoteSnapshot(
  */
 enum class SendStatus { CONFIRMED, SUBMITTED_UNCONFIRMED, UNKNOWN }
 
+/**
+ * The send was definitively refused: either it stopped before the signature
+ * left the device (validation, node preparation, verification, fee cap), or
+ * the node explicitly rejected the pushed transaction. No transaction is in
+ * flight, so the user may correct the input and send again.
+ */
+class SendRefusedException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
 data class SendResult(
     val txHash: String,
     val description: String,
@@ -98,7 +106,7 @@ class WalletRepository(context: Context) {
 
     /**
      * The configured endpoint with its transport security state. A bare
-     * (plaintext) endpoint, including the built-in default, carries
+     * (plaintext) endpoint, including endpoints stored by older builds, carries
      * requiresPlaintextAcknowledgement until the user confirms the
      * insecure-connection warning; no connection is made before that.
      */
@@ -309,104 +317,28 @@ class WalletRepository(context: Context) {
         feeShor: Long,
         feeCapShor: Long? = null,
     ): SendResult = withContext(Dispatchers.IO) {
-        require(amountShor > 0) { "enter an amount greater than zero" }
-        require(feeShor >= 0) { "the fee cannot be negative" }
-        require(feeCapShor == null || feeCapShor >= feeShor) {
-            "the fee cap is below the requested fee"
-        }
-        val wallet = wallet() ?: throw IllegalStateException("there is no wallet")
-        val entry = wallet.primary
-        val to = QscAddress.decode(recipient)
-        require(!to.contentEquals(entry.addressBytes)) { "the recipient is the sending address" }
-
-        val client: NodeClient
-        val signed: org.qsc.wallet.proto.Transaction
-        val verifiedFee: Long
-        val expectedNonce: Long
-        try {
-            client = client()
-            val status = client.nodeStatus()
-            if (!status.synced) {
-                throw IllegalStateException("the node is not synced. Nothing was signed.")
-            }
-            if (status.height < TransactionCodec.KECCAK512_ACTIVATION_HEIGHT) {
-                // Mainnet is far past the v2 activation height; a node
-                // claiming less is on another chain or far behind. Never
-                // downgrade the envelope on a node's say-so.
-                throw IllegalStateException(
-                    "the node reports a block height before the current network. Nothing was signed.",
-                )
-            }
-            // Refuse a node on a different chain; sign only for the pin.
-            TransactionCodec.verifyChainId(client.chainId())
-            val account = client.accountState(entry.addressBytes)
-            if (account.nonce == Long.MAX_VALUE) {
-                throw IllegalStateException("the account nonce is out of range. Nothing was signed.")
-            }
-            expectedNonce = account.nonce + 1
-            if (BigInteger.valueOf(amountShor) > BigInteger.valueOf(account.balance)) {
-                throw IllegalStateException("the balance does not cover the amount and fee")
-            }
-
-            val feeCap = feeCapShor ?: if (feeShor == 0L) {
-                TransactionCodec.blankFeeCap(amountShor)
-            } else {
-                feeShor
-            }
-            val intent = TransactionCodec.Intent(
-                fromAddress = entry.addressBytes,
-                publicKey = entry.publicKey,
-                scheme = entry.scheme,
-                toAddress = to,
-                amountShor = amountShor,
-                feeCapShor = feeCap,
-                expectedNonce = expectedNonce,
-            )
-
-            // The node charges baseFee per byte of the final signed
-            // transaction and drops transactions that pay less. Size the
-            // signed form without signing, raise the requested fee when
-            // needed, but never above the cap: a node inflating baseFee
-            // can at most make us refuse, not burn the balance as fees.
-            var fee = feeShor
-            var verified: TransactionCodec.Verified? = null
-            var rounds = 0
-            while (verified == null) {
-                val prepared = client.prepareTransfer(entry.publicKey, to, amountShor, fee)
-                val candidate = TransactionCodec.verifyPrepared(prepared, intent)
-                val required = BigInteger.valueOf(status.baseFee) *
-                    BigInteger.valueOf(
-                        TransactionCodec.estimatedSignedSize(candidate.taggedTx, entry.scheme).toLong(),
-                    )
-                when {
-                    required <= BigInteger.valueOf(candidate.feeShor) -> verified = candidate
-                    required > BigInteger.valueOf(feeCap) -> throw IllegalStateException(
-                        "the network fee is above your limit. Enter a higher fee explicitly " +
-                            "if you want to pay it. Nothing was signed.",
-                    )
-                    rounds >= 3 -> throw IllegalStateException(
-                        "the node did not prepare the transaction with the requested fee. " +
-                            "Nothing was signed.",
-                    )
-                    else -> {
-                        fee = required.toLong()
-                        rounds++
-                    }
-                }
-            }
-            val verifiedTx = verified
-                ?: throw IllegalStateException("the transaction was not verified. Nothing was signed.")
-            verifiedFee = verifiedTx.feeShor
-            val total = BigInteger.valueOf(amountShor) + BigInteger.valueOf(verifiedFee)
-            if (total > BigInteger.valueOf(account.balance)) {
-                throw IllegalStateException("the balance does not cover the amount and fee")
-            }
-            signed = TransactionCodec.signVerified(verifiedTx, entry.scheme, entry.secretKey)
+        // Everything before the push is a refusal if it fails: nothing is
+        // signed or submitted, so it is reported as an error (not UNKNOWN).
+        val preparation = try {
+            prepareAndSign(recipient, amountShor, feeShor, feeCapShor)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: SendRefusedException) {
+            throw e
         } catch (e: StatusRuntimeException) {
-            throw IllegalStateException(friendlyStatus(e), e)
+            throw SendRefusedException(friendlyStatus(e), e)
         } catch (e: StatusException) {
-            throw IllegalStateException(nodeError(e.status.description), e)
+            throw SendRefusedException(nodeError(e.status.description), e)
+        } catch (e: Exception) {
+            throw SendRefusedException(
+                e.message?.takeIf { it.isNotBlank() } ?: "the transaction was refused. Nothing was signed.",
+                e,
+            )
         }
+        val client = preparation.client
+        val signed = preparation.signed
+        val verifiedFee = preparation.feeShor
+        val expectedNonce = preparation.nonce
 
         // From here the signature leaves the device exactly once. A
         // transport failure is an unknown outcome, not a failure to retry.
@@ -422,7 +354,7 @@ class WalletRepository(context: Context) {
         if (outcome != null && !outcome.submitted &&
             (outcome.code == "ERROR" || outcome.code == "VALIDATION_FAILED")
         ) {
-            throw IllegalStateException(
+            throw SendRefusedException(
                 buildString {
                     append(texts().get("the node rejected the transaction"))
                     val description = outcome.description.trim().take(200)
@@ -433,7 +365,7 @@ class WalletRepository(context: Context) {
         val pushOutcome = outcome
         val claimMatches = pushOutcome != null && pushOutcome.submitted &&
             pushOutcome.txHash.equals(localTxHash, ignoreCase = true)
-        val included = pollForInclusion(client, entry.addressBytes, localTxHash)
+        val included = pollForInclusion(client, preparation.addressBytes, localTxHash)
         val status = when {
             included -> SendStatus.CONFIRMED
             claimMatches -> SendStatus.SUBMITTED_UNCONFIRMED
@@ -457,28 +389,135 @@ class WalletRepository(context: Context) {
         )
     }
 
+    private data class SignedPreparation(
+        val client: NodeClient,
+        val signed: org.qsc.wallet.proto.Transaction,
+        val feeShor: Long,
+        val nonce: Long,
+        val addressBytes: ByteArray,
+    )
+
+    /**
+     * Validate the user's intent, fetch and verify the node-prepared
+     * transaction against the pinned mainnet chain_id and fee cap, then sign
+     * once. Throws on any refusal; no exception here means nothing was signed.
+     */
+    private fun prepareAndSign(
+        recipient: String,
+        amountShor: Long,
+        feeShor: Long,
+        feeCapShor: Long?,
+    ): SignedPreparation {
+        require(amountShor > 0) { "enter an amount greater than zero" }
+        require(feeShor >= 0) { "the fee cannot be negative" }
+        require(feeCapShor == null || feeCapShor >= feeShor) {
+            "the fee cap is below the requested fee"
+        }
+        val wallet = wallet() ?: throw IllegalStateException("there is no wallet")
+        val entry = wallet.primary
+        val to = QscAddress.decode(recipient)
+        require(!to.contentEquals(entry.addressBytes)) { "the recipient is the sending address" }
+
+        val client = client()
+        val status = client.nodeStatus()
+        if (!status.synced) {
+            throw IllegalStateException("the node is not synced. Nothing was signed.")
+        }
+        if (status.height < TransactionCodec.KECCAK512_ACTIVATION_HEIGHT) {
+            // Mainnet is far past the v2 activation height; a node
+            // claiming less is on another chain or far behind. Never
+            // downgrade the envelope on a node's say-so.
+            throw IllegalStateException(
+                "the node reports a block height before the current network. Nothing was signed.",
+            )
+        }
+        // Refuse a node on a different chain; sign only for the pin.
+        TransactionCodec.verifyChainId(client.chainId())
+        val account = client.accountState(entry.addressBytes)
+        if (account.nonce == Long.MAX_VALUE) {
+            throw IllegalStateException("the account nonce is out of range. Nothing was signed.")
+        }
+        val expectedNonce = account.nonce + 1
+        if (BigInteger.valueOf(amountShor) > BigInteger.valueOf(account.balance)) {
+            throw IllegalStateException("the balance does not cover the amount and fee")
+        }
+
+        val feeCap = feeCapShor ?: if (feeShor == 0L) {
+            TransactionCodec.blankFeeCap(amountShor)
+        } else {
+            feeShor
+        }
+        val intent = TransactionCodec.Intent(
+            fromAddress = entry.addressBytes,
+            publicKey = entry.publicKey,
+            scheme = entry.scheme,
+            toAddress = to,
+            amountShor = amountShor,
+            feeCapShor = feeCap,
+            expectedNonce = expectedNonce,
+        )
+
+        // The node charges baseFee per byte of the final signed
+        // transaction and drops transactions that pay less. Size the
+        // signed form without signing, raise the requested fee when
+        // needed, but never above the cap: a node inflating baseFee
+        // can at most make us refuse, not burn the balance as fees.
+        var fee = feeShor
+        var verified: TransactionCodec.Verified? = null
+        var rounds = 0
+        while (verified == null) {
+            val prepared = client.prepareTransfer(entry.publicKey, to, amountShor, fee)
+            val candidate = TransactionCodec.verifyPrepared(prepared, intent)
+            val required = BigInteger.valueOf(status.baseFee) *
+                BigInteger.valueOf(
+                    TransactionCodec.estimatedSignedSize(candidate.taggedTx, entry.scheme).toLong(),
+                )
+            when {
+                required <= BigInteger.valueOf(candidate.feeShor) -> verified = candidate
+                required > BigInteger.valueOf(feeCap) -> throw IllegalStateException(
+                    "the network fee is above your limit. Enter a higher fee explicitly " +
+                        "if you want to pay it. Nothing was signed.",
+                )
+                rounds >= 3 -> throw IllegalStateException(
+                    "the node did not prepare the transaction with the requested fee. " +
+                        "Nothing was signed.",
+                )
+                else -> {
+                    fee = required.toLong()
+                    rounds++
+                }
+            }
+        }
+        val verifiedTx = verified
+            ?: throw IllegalStateException("the transaction was not verified. Nothing was signed.")
+        val verifiedFee = verifiedTx.feeShor
+        val total = BigInteger.valueOf(amountShor) + BigInteger.valueOf(verifiedFee)
+        if (total > BigInteger.valueOf(account.balance)) {
+            throw IllegalStateException("the balance does not cover the amount and fee")
+        }
+        val signed = TransactionCodec.signVerified(verifiedTx, entry.scheme, entry.secretKey)
+        return SignedPreparation(client, signed, verifiedFee, expectedNonce, entry.addressBytes)
+    }
+
     /**
      * Poll history for [txHashHex] (locally computed) until it appears or
      * the bound expires. Only observed inclusion counts as confirmation;
      * a node's SUBMITTED claim alone never does.
      */
-    private fun pollForInclusion(client: NodeClient, address: ByteArray, txHashHex: String): Boolean {
+    private suspend fun pollForInclusion(client: NodeClient, address: ByteArray, txHashHex: String): Boolean {
         val deadline = System.currentTimeMillis() + INCLUSION_TIMEOUT_MS
         while (true) {
             try {
                 if (client.hasTransaction(address, txHashHex)) return true
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Keep polling until the deadline; a failed read is not
                 // evidence the transaction is absent.
             }
             val remaining = deadline - System.currentTimeMillis()
             if (remaining <= 0) return false
-            try {
-                Thread.sleep(minOf(INCLUSION_POLL_MS, remaining))
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return false
-            }
+            kotlinx.coroutines.delay(minOf(INCLUSION_POLL_MS, remaining))
         }
     }
 

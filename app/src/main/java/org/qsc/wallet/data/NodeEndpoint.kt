@@ -8,8 +8,8 @@ package org.qsc.wallet.data
  * - `grpc://host[:port]` — plaintext, explicitly chosen by the user typing
  *   the scheme. [isInsecurePlaintext] is true and the UI must warn, but
  *   the choice itself is the acknowledgement.
- * - bare `host[:port]` (including the built-in [DEFAULT] and endpoints
- *   stored by older builds) — plaintext that was never explicitly
+ * - bare `host[:port]` (including endpoints stored by older builds)
+ *   — plaintext that was never explicitly
  *   acknowledged. [requiresPlaintextAcknowledgement] is true and no
  *   connection may be made until the user acknowledges the warning
  *   (WalletRepository.acknowledgePlaintextEndpoint).
@@ -40,12 +40,16 @@ data class NodeEndpoint(
 
     companion object {
         /**
-         * Built-in default node. It is a bare IP with no TLS, so it parses
-         * as unacknowledged plaintext: usable only after the user confirms
-         * the insecure-connection warning, and marked insecure in the UI.
+         * Built-in default node. It is a TLS endpoint: the node must present
+         * a valid certificate for this hostname, and there is no plaintext
+         * fallback.
          */
-        const val DEFAULT = "170.106.143.251:19009"
-        val LEGACY_DEFAULTS = setOf("148.116.88.170:19009", "151.145.54.229:19009")
+        const val DEFAULT = "grpcs://shorqs.com:443"
+        val LEGACY_DEFAULTS = setOf(
+            "148.116.88.170:19009",
+            "151.145.54.229:19009",
+            "170.106.143.251:19009",
+        )
         const val DEFAULT_PORT = 19009
         const val DEFAULT_TLS_PORT = 443
 

@@ -105,7 +105,7 @@ fun HomeScreen(
                     modifier = Modifier.padding(horizontal = 0.dp),
                 )
             }
-            if (EndpointSecurity.isPlaintextEndpoint(state.endpoint)) {
+            if (EndpointSecurity.needsPlaintextAcknowledgement(state.endpoint)) {
                 item {
                     QscCard {
                         Text(
@@ -124,6 +124,10 @@ fun HomeScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = QscMuted,
                         )
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = { viewModel.acknowledgePlaintextEndpoint() }) {
+                            Text(str("Connect anyway"))
+                        }
                     }
                 }
             }
@@ -172,7 +176,7 @@ fun HomeScreen(
                 Spacer(Modifier.height(4.dp))
                 SectionHeader(str("Recent activity"))
             }
-            if (!state.historyComplete && state.history.isNotEmpty()) {
+            if (!state.historyComplete) {
                 item {
                     QscCard {
                         Text(
@@ -185,9 +189,11 @@ fun HomeScreen(
             }
             if (state.history.isEmpty()) {
                 item {
+                    val activityUnknown = !state.historyComplete ||
+                        (state.balanceError != null && !state.balanceKnown)
                     QscCard {
                         Text(
-                            if (state.balanceError != null && !state.balanceKnown) {
+                            if (activityUnknown) {
                                 str("Activity could not be loaded.")
                             } else {
                                 str("No transactions yet.")
@@ -197,8 +203,8 @@ fun HomeScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            if (state.balanceError != null && !state.balanceKnown) {
-                                str("The node did not answer. Empty here does not mean there is no activity.")
+                            if (activityUnknown) {
+                                str("The node did not return all activity. Empty here does not mean there is no activity.")
                             } else {
                                 str("Send or receive QSC to see activity here.")
                             },

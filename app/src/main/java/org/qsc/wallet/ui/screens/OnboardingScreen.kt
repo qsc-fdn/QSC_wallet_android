@@ -99,6 +99,7 @@ fun OnboardingScreen(state: WalletUiState, viewModel: WalletViewModel) {
     var authMessage by remember { mutableStateOf<String?>(null) }
     val msgAuthFailed = str("Authentication was cancelled or failed.")
     val msgImportTooLarge = str("That file is too large to be a QSC wallet file.")
+    val msgImportUnreadable = str("Could not read the wallet file.")
 
     fun performAction(action: SensitiveAction) {
         when (action) {
@@ -129,9 +130,10 @@ fun OnboardingScreen(state: WalletUiState, viewModel: WalletViewModel) {
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            val text = withContext(Dispatchers.IO) { readText(context, uri) }
+            val outcome = withContext(Dispatchers.IO) { readText(context, uri) }
+            val text = outcome.text
             if (text == null) {
-                authMessage = msgImportTooLarge
+                authMessage = if (outcome.tooLarge) msgImportTooLarge else msgImportUnreadable
             } else {
                 importText = text
                 importName = displayName(context, uri)
@@ -488,7 +490,10 @@ fun OnboardingScreen(state: WalletUiState, viewModel: WalletViewModel) {
                         val chars = passphrase.takeIf { it.isNotEmpty() }?.toCharArray()
                         importText = null
                         passphrase = ""
-                        viewModel.importWallet(text, chars)
+                        // The user confirmed the warning: allow plaintext and
+                        // legacy-encrypted files. Unsupported formats (QSCW3,
+                        // unknown QSCW*) are still refused by the core.
+                        viewModel.importWallet(text, chars, allowLegacy = true)
                         chars?.fill('\u0000')
                     },
                 ) { Text(str("I understand, import anyway")) }
@@ -568,20 +573,19 @@ private fun importRiskWarning(risk: ImportRisk): String = when (risk) {
         "Warning: this wallet file uses the unsupported QSCW3 format. It must not be decrypted as " +
             "a legacy file; importing will likely fail. Convert it with the node or web wallet first.",
     )
-    ImportRisk.QSCW4 -> str(
-        "Warning: this wallet file uses the QSCW4 (scrypt) format. Import depends on core support " +
-            "for QSCW4; if it fails, convert it with the node or web wallet. Do not treat a failure " +
-            "as a wrong passphrase.",
-    )
+    ImportRisk.ENCRYPTED_QSCW4 -> str("Encrypted QSCW4 (scrypt) wallet file.")
+    ImportRisk.ENCRYPTED_QSCW2 -> str("Encrypted QSCW2 wallet file.")
     ImportRisk.UNKNOWN -> str(
-        "Warning: this file is not recognised as an encrypted QSCW2 wallet. It may be plaintext, " +
+        "Warning: this file is not recognised as an encrypted QSCW2/QSCW4 wallet. It may be plaintext, " +
             "legacy-encrypted, or not a wallet at all. Import only if you trust its source.",
     )
-    ImportRisk.ENCRYPTED_QSCW2 -> str("Encrypted QSCW2 wallet file.")
 }
 
+/** Result of reading a picked wallet file: text, too large, or unreadable. */
+private class ReadOutcome(val text: String?, val tooLarge: Boolean)
+
 /** Bounded read: a wallet.json is kilobytes; refuse anything huge. */
-private fun readText(context: Context, uri: Uri): String? = try {
+private fun readText(context: Context, uri: Uri): ReadOutcome = try {
     context.contentResolver.openInputStream(uri)?.use { input ->
         val limit = 2 * 1024 * 1024
         val buffer = ByteArray(8192)
@@ -591,13 +595,13 @@ private fun readText(context: Context, uri: Uri): String? = try {
             val read = input.read(buffer)
             if (read < 0) break
             total += read
-            if (total > limit) return@use null
+            if (total > limit) return ReadOutcome(null, tooLarge = true)
             out.write(buffer, 0, read)
         }
-        String(out.toByteArray(), Charsets.UTF_8)
-    }
+        ReadOutcome(String(out.toByteArray(), Charsets.UTF_8), tooLarge = false)
+    } ?: ReadOutcome(null, tooLarge = false)
 } catch (_: Exception) {
-    null
+    ReadOutcome(null, tooLarge = false)
 }
 
 private fun displayName(context: Context, uri: Uri): String {

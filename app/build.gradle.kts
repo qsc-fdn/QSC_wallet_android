@@ -23,8 +23,8 @@ android {
         applicationId = "org.qsc.wallet"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "1.0.15"
+        versionCode = 20
+        versionName = "1.0.19"
     }
 
     signingConfigs {
@@ -86,6 +86,12 @@ android {
             enableSplit = true
         }
     }
+
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
 }
 
 protobuf {
@@ -131,5 +137,9 @@ dependencies {
     implementation(libs.zxing.core)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.test.ext.junit)
+    testImplementation(libs.androidx.compose.ui.test.junit4)
 }

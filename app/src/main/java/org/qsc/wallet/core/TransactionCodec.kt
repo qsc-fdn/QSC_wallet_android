@@ -45,6 +45,9 @@ object TransactionCodec {
     /** Fresh copy of the pinned mainnet chain_id bytes. */
     val mainnetChainId: ByteArray get() = Hex.decode(MAINNET_CHAIN_ID_HEX)
 
+    /** chain_id length: genesis prev-header hash (50 bytes) || header hash (32). */
+    const val CHAIN_ID_SIZE = 82
+
     /** Blank-fee cap bounds in shor: at most 0.01 QSC, at least 0.001 QSC. */
     const val BLANK_FEE_CAP_MAX_SHOR = 10_000_000L
     const val BLANK_FEE_CAP_MIN_SHOR = 1_000_000L
@@ -76,9 +79,14 @@ object TransactionCodec {
      * Check a node-claimed chain_id against the pin. Returns the pinned
      * chain_id to sign with; throws on any mismatch, so a signature is
      * never produced for a chain this wallet is not configured for.
+     *
+     * [expected] defaults to the mainnet pin and is only overridden by
+     * integration tests that run against a private devnet. Production code
+     * (WalletRepository.send) never passes it.
      */
-    fun verifyChainId(nodeChainId: ByteArray): ByteArray {
-        val pinned = mainnetChainId
+    fun verifyChainId(nodeChainId: ByteArray, expected: ByteArray = mainnetChainId): ByteArray {
+        val pinned = expected
+        require(pinned.isNotEmpty()) { "the expected chain id is invalid. Nothing was signed." }
         require(MessageDigest.isEqual(nodeChainId, pinned)) {
             "the node is on a different chain than this wallet is configured for. Nothing was signed."
         }
@@ -123,6 +131,7 @@ object TransactionCodec {
         prepared: Transaction,
         intent: Intent,
         claimedSignableHash: ByteArray? = null,
+        chainId: ByteArray = mainnetChainId,
     ): Verified {
         fun fail(message: String): Nothing =
             throw IllegalArgumentException("$message Nothing was signed.")
@@ -158,7 +167,15 @@ object TransactionCodec {
         if (!prepared.publicKey.toByteArray().contentEquals(intent.publicKey)) {
             fail("The prepared transaction is not for this wallet.")
         }
-        if (prepared.version != 0 && prepared.version != VERSION_KECCAK512) {
+        // The node's TransferCoins prepares an unsigned transfer with its
+        // default legacy envelope version (1) or leaves it unset (0); the
+        // wallet stamps the current v2 envelope itself below, and only after
+        // the node height check (>= KECCAK512_ACTIVATION_HEIGHT) passed. Any
+        // other version is refused.
+        if (prepared.version != 0 &&
+            prepared.version != VERSION_SHA256 &&
+            prepared.version != VERSION_KECCAK512
+        ) {
             fail("The prepared transaction uses an envelope version this wallet refuses to sign.")
         }
         if (prepared.signatureSchemeValue != 0 &&
@@ -189,7 +206,7 @@ object TransactionCodec {
             .setNonce(intent.expectedNonce)
             .setSignatureSchemeValue(intent.scheme.id)
             .build()
-        val recomputed = signableHash(tagged, mainnetChainId)
+        val recomputed = signableHash(tagged, chainId)
         if (claimedSignableHash != null &&
             !MessageDigest.isEqual(recomputed, claimedSignableHash)
         ) {
@@ -213,11 +230,12 @@ object TransactionCodec {
         verified: Verified,
         scheme: SignatureScheme,
         secretKey: ByteArray,
+        chainId: ByteArray = mainnetChainId,
     ): Transaction {
         val tagged = verified.taggedTx
         require(tagged.version == VERSION_KECCAK512) { "only version 2 transactions are signed" }
         require(tagged.signatureSchemeValue == scheme.id) { "the signature scheme does not match" }
-        val recomputed = signableHash(tagged, mainnetChainId)
+        val recomputed = signableHash(tagged, chainId)
         require(MessageDigest.isEqual(recomputed, verified.signableHash)) {
             "the transaction changed after verification. Nothing was signed."
         }
@@ -258,13 +276,17 @@ object TransactionCodec {
         return hashForVersion(out.toByteArray(), tx.version)
     }
 
-    /** Signable hash under [chainId]. Version 2 and the pinned chain only. */
-    fun signableHash(tx: Transaction, chainId: ByteArray): ByteArray {
+    /**
+     * Signable hash under [chainId]. Version 2 only. Production callers use
+     * the default pinned mainnet chain id; [verifyChainId] is the gate that
+     * binds the override to an explicit expected value.
+     */
+    fun signableHash(tx: Transaction, chainId: ByteArray = mainnetChainId): ByteArray {
         require(tx.version == VERSION_KECCAK512) {
             "only version 2 transactions are signed"
         }
-        require(MessageDigest.isEqual(chainId, mainnetChainId)) {
-            "the chain id does not match the pinned mainnet chain. Nothing was signed."
+        require(chainId.isNotEmpty()) {
+            "the chain id is invalid. Nothing was signed."
         }
         val out = ByteArrayOutputStream()
         out.write(DOMAIN)

@@ -64,6 +64,7 @@ import org.qsc.wallet.ui.components.QscTopBar
 import org.qsc.wallet.ui.components.RecoveryPhraseDialog
 import org.qsc.wallet.ui.components.SectionHeader
 import org.qsc.wallet.ui.i18n.AppLanguage
+import org.qsc.wallet.ui.i18n.LocalTexts
 import org.qsc.wallet.ui.i18n.str
 import org.qsc.wallet.ui.theme.QscBackground
 import org.qsc.wallet.ui.theme.QscGold
@@ -81,6 +82,7 @@ fun SettingsScreen(
 ) {
     val entry = state.wallet ?: return
     val context = LocalContext.current
+    val texts = LocalTexts.current
     val scope = rememberCoroutineScope()
     var endpointText by remember(state.endpoint) { mutableStateOf(state.endpoint) }
     var showExport by remember { mutableStateOf(false) }
@@ -116,11 +118,14 @@ fun SettingsScreen(
             }
             SensitiveAction.ERASE -> showErase = true
             SensitiveAction.ENDPOINT_CHANGE -> {
-                // Plaintext endpoints need a second, explicit confirmation.
-                if (EndpointSecurity.isPlaintextEndpoint(endpointText)) {
+                // Plaintext endpoints need a second, explicit confirmation,
+                // unless it is the same already-confirmed endpoint (grpc://).
+                val sameConfirmed = endpointText.trim() == state.endpoint.trim() &&
+                    EndpointSecurity.isAcknowledgedPlaintextEndpoint(state.endpoint)
+                if (EndpointSecurity.isPlaintextEndpoint(endpointText) && !sameConfirmed) {
                     showPlaintextEndpointWarning = true
                 } else {
-                    viewModel.saveEndpoint(endpointText.trim())
+                    viewModel.saveEndpoint(endpointText.trim(), plaintextAcknowledged = sameConfirmed)
                 }
             }
             else -> Unit
@@ -253,9 +258,9 @@ fun SettingsScreen(
                         }
                     } else {
                         Text(
-                            str("Plaintext endpoint: this connection is not encrypted and the node is not authenticated. Anyone on the network path (public Wi-Fi, ISP, router) can see your address and transactions and impersonate the node. Prefer grpcs://your-node-hostname:19009 with a valid TLS certificate. Cleartext traffic is disabled in the app manifest, so a plaintext endpoint may simply fail to connect."),
+                            str("This node connection is not encrypted. Do not use it on public Wi-Fi."),
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error,
+                            color = QscMuted,
                         )
                     }
                     Spacer(Modifier.height(6.dp))
@@ -452,7 +457,8 @@ fun SettingsScreen(
                                     val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
                                     exportLauncher.launch("qsc-wallet-$stamp.json")
                                 } catch (e: Exception) {
-                                    exportError = e.message ?: exportFailText
+                                    exportError = e.message?.takeIf { it.isNotBlank() }
+                                        ?.let { texts.get(it) } ?: exportFailText
                                 }
                             }
                         }
@@ -543,14 +549,13 @@ fun SettingsScreen(
             title = { Text(str("Use a plaintext node endpoint?")) },
             text = {
                 Text(
-                    str(
-                        "Endpoint %s is not encrypted (no grpcs:// TLS). Anyone on the network path can " +
-                            "impersonate this node, see your address and transactions, and feed the app " +
-                            "false balances and history. Cleartext traffic is disabled in the app, so " +
-                            "this endpoint may not connect at all. Use grpcs://your-node-hostname:19009 " +
-                            "with a valid TLS certificate instead.",
-                        endpointText.trim(),
-                    ),
+                                            str(
+                            "Endpoint %s is not encrypted (no grpcs:// TLS). Anyone on the network path can " +
+                                "impersonate this node, see your address and transactions, and feed the app " +
+                                "false balances and history. Use grpcs://your-node-hostname:19009 " +
+                                "with a valid TLS certificate instead.",
+                            endpointText.trim(),
+                        ),
                 )
             },
             confirmButton = {

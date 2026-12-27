@@ -42,13 +42,21 @@ class SecurityHelpersTest {
 
     @Test
     fun importClassification() {
-        fun payload(magic: String): String =
-            Base64.getEncoder().encodeToString(magic.toByteArray() + ByteArray(64))
+        fun payload(magic: String, filler: Byte = 0): String =
+            Base64.getEncoder().encodeToString(magic.toByteArray() + ByteArray(64) { filler })
 
         assertEquals(
             ImportRisk.ENCRYPTED_QSCW2,
             ImportRiskClassifier.classify(
                 """{"encrypted":true,"addresses":[{"hexseed":"${payload("QSCW2")}"}]}""",
+            ).risk,
+        )
+        // Salt bytes change the base64 characters after the magic; the
+        // classification must decode the magic, not match a fixed prefix.
+        assertEquals(
+            ImportRisk.ENCRYPTED_QSCW2,
+            ImportRiskClassifier.classify(
+                """{"encrypted":true,"addresses":[{"hexseed":"${payload("QSCW2", 0xAB.toByte())}"}]}""",
             ).risk,
         )
         assertEquals(
@@ -69,12 +77,12 @@ class SecurityHelpersTest {
                 """{"encrypted":true,"addresses":[{"hexseed":"${payload("QSCW3")}"}]}""",
             ).risk,
         )
-        assertEquals(
-            ImportRisk.QSCW4,
-            ImportRiskClassifier.classify(
-                """{"encrypted":true,"addresses":[{"hexseed":"${payload("QSCW4")}"}]}""",
-            ).risk,
+        val qscw4 = ImportRiskClassifier.classify(
+            """{"encrypted":true,"addresses":[{"hexseed":"${payload("QSCW4", 0xAB.toByte())}"}]}""",
         )
+        assertEquals(ImportRisk.ENCRYPTED_QSCW4, qscw4.risk)
+        assertFalse("QSCW4 is a supported encrypted format and needs no warning", qscw4.requiresWarning)
+        assertFalse(ImportRiskClassifier.classify("""{"encrypted":true,"addresses":[{"hexseed":"${payload("QSCW2")}"}]}""").requiresWarning)
         assertTrue(ImportRiskClassifier.classify("{}").requiresWarning)
     }
 

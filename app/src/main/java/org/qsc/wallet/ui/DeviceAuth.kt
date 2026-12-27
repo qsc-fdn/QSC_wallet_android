@@ -84,6 +84,10 @@ fun rememberDeviceAuthenticator(
         SensitiveAction.ENDPOINT_CHANGE to str("Unlock to change the node endpoint"),
     )
 
+    // The map is rebuilt on every recomposition; keep the latest one without
+    // recreating the returned lambda.
+    val currentTitles by rememberUpdatedState(titles)
+
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -99,14 +103,14 @@ fun rememberDeviceAuthenticator(
         )
     }
 
-    return remember(keyguard, launcher, titles) {
+    return remember(keyguard, launcher) {
         { action: SensitiveAction ->
             if (keyguard?.isDeviceSecure != true) {
                 currentOnOutcome(action, AuthOutcome.NO_DEVICE_LOCK)
             } else {
                 @Suppress("DEPRECATION")
                 val intent = keyguard.createConfirmDeviceCredentialIntent(
-                    titles[action],
+                    currentTitles[action],
                     null,
                 )
                 if (intent == null) {

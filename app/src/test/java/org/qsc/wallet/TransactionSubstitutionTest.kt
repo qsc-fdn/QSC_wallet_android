@@ -86,9 +86,15 @@ class TransactionSubstitutionTest {
         assertEquals(fee, verified.feeShor)
         assertEquals(nonce, verified.nonce)
         assertEquals(TransactionCodec.VERSION_KECCAK512, verified.taggedTx.version)
-        // Node may also leave version/nonce/scheme unset; they are tagged locally.
+        // The node leaves nonce/scheme unset and prepares the unsigned
+        // transfer with envelope version 0 or its default legacy version 1;
+        // the wallet tags all of them as the current v2 envelope locally.
         val untagged = prepared(version = 0, txNonce = 0, schemeId = 0)
         assertEquals(fee, TransactionCodec.verifyPrepared(untagged, intent).feeShor)
+        val nodeDefault = prepared(version = TransactionCodec.VERSION_SHA256, txNonce = 0, schemeId = 0)
+        val tagged = TransactionCodec.verifyPrepared(nodeDefault, intent)
+        assertEquals(TransactionCodec.VERSION_KECCAK512, tagged.taggedTx.version)
+        assertEquals(fee, tagged.feeShor)
     }
 
     @Test
@@ -107,8 +113,8 @@ class TransactionSubstitutionTest {
         assertRefused("nonce", prepared(txNonce = nonce + 1))
         assertRefused("scheme", prepared(schemeId = SignatureScheme.ML_DSA_65.id))
         assertRefused(
-            "version downgrade",
-            prepared(version = TransactionCodec.VERSION_SHA256),
+            "unknown envelope version",
+            prepared(version = 3),
         )
     }
 
@@ -122,13 +128,14 @@ class TransactionSubstitutionTest {
         } catch (_: IllegalArgumentException) {
             // expected
         }
-        // Signing hash under any other chain id is refused too.
-        try {
-            TransactionCodec.signableHash(prepared(), ByteArray(82) { 9 })
-            fail("signable hash under a foreign chain id must be refused")
-        } catch (_: IllegalArgumentException) {
-            // expected
-        }
+        // The default signing path is pinned: a verified transaction hashes
+        // under the mainnet pin, never under a node-supplied chain id.
+        val verified = TransactionCodec.verifyPrepared(prepared(), intent)
+        assertTrue(
+            verified.signableHash.contentEquals(
+                TransactionCodec.signableHash(prepared(), TransactionCodec.mainnetChainId),
+            ),
+        )
     }
 
     @Test

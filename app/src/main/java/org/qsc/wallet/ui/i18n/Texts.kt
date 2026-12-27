@@ -331,6 +331,7 @@ val ChineseTexts = Texts(
         "Passphrase (12+ characters)" to "口令（至少 12 个字符）",
         "Use at least 12 characters." to "至少使用 12 个字符。",
         "Plaintext node connection" to "明文节点连接",
+        "Connect anyway" to "仍然连接",
         "Current endpoint: %s" to "当前节点：%s",
         "Use a plaintext node endpoint?" to "使用明文节点？",
         "Save plaintext endpoint anyway" to "仍然保存明文节点",
@@ -339,6 +340,101 @@ val ChineseTexts = Texts(
         "Unlock to erase this wallet" to "解锁以删除此钱包",
         "Unlock to export the encrypted backup" to "解锁以导出加密备份",
         "Unlock to change the node endpoint" to "解锁以更改节点地址",
+
+        // 1.0.16: verified signing, lock, plaintext warnings, import warnings.
+        "A previous transaction outcome is unknown. Check your history before sending again." to
+            "上一笔交易的结果未知。再次发送前请先检查记录。",
+        "Balance could not be loaded — refresh before sending." to
+            "无法加载余额 — 发送前请刷新。",
+        "Balance could not be loaded. This does not mean the balance is zero. Check the node connection and refresh." to
+            "无法加载余额。这不代表余额为零。请检查节点连接并刷新。",
+        "Balance may be out of date: the last refresh failed. Pull Refresh to retry." to
+            "余额可能已过期：上次刷新失败。请点击刷新重试。",
+        "Could not read the wallet file." to "无法读取钱包文件。",
+        "Encrypted QSCW2 wallet file." to "加密的 QSCW2 钱包文件。",
+        "Encrypted QSCW4 (scrypt) wallet file." to "加密的 QSCW4 (scrypt) 钱包文件。",
+        "Enter a valid fee cap, or refresh so the network minimum fee is known." to
+            "请输入有效的手续费上限，或先刷新以获取网络最低手续费。",
+        "If the node asks for a fee above the cap, or a different recipient or amount, the transaction must be refused, not signed. This action cannot be undone." to
+            "如果节点要求超过上限的手续费，或不同的收款地址或金额，交易必须被拒绝，不能签名。此操作无法撤销。",
+        "Leave empty to pay the network minimum, up to the fee cap below. Zero does not mean a zero fee." to
+            "留空则按网络最低手续费支付，且不超过下方的手续费上限。零不代表免手续费。",
+        "Pasted from the clipboard. Clipboard contents can be swapped by other apps: verify the full recipient address in the review step before signing." to
+            "已从剪贴板粘贴。剪贴板内容可能被其他应用替换：签名前请在确认步骤核对完整的收款地址。",
+        "Plaintext endpoint: this connection is not encrypted and the node is not authenticated. Anyone on the network path (public Wi-Fi, ISP, router) can see your address and transactions and impersonate the node. Prefer grpcs://your-node-hostname:19009 with a valid TLS certificate." to
+            "明文节点：此连接未加密，节点也未经认证。网络路径上的任何人（公共 Wi-Fi、运营商、路由器）都能看到你的地址和交易，并可冒充节点。建议使用带有效 TLS 证书的 grpcs://你的节点域名:19009。",
+        "Refresh and check your history for this payment. Only send again if it is clearly absent." to
+            "请刷新并检查记录中是否有这笔付款。只有确认完全没有这笔付款时才能再次发送。",
+        "Some activity could not be loaded, so this history may be incomplete." to
+            "部分活动记录无法加载，因此此记录可能不完整。",
+        "TLS endpoint (grpcs://). The node must present a valid certificate for this hostname; there is no plaintext fallback. https:// is not accepted for the node endpoint." to
+            "TLS 节点（grpcs://）。节点必须提供此域名的有效证书；不会回退到明文连接。节点地址不接受 https://。",
+        "That file is too large to be a QSC wallet file." to "该文件过大，不可能是 QSC 钱包文件。",
+        "The amount and fee cap do not fit the known balance." to
+            "金额与手续费上限超出已知余额。",
+        "The balance could not be loaded. Refresh before sending." to
+            "无法加载余额。发送前请刷新。",
+        "The balance could not be loaded. Refresh before sending; an unknown balance is not zero." to
+            "无法加载余额。发送前请刷新；未知余额不等于零。",
+        "The balance does not cover the amount and fee cap." to
+            "余额不足以支付金额和手续费上限。",
+        "The estimated network minimum fee is above your fee cap. Raise the cap to continue." to
+            "预估网络最低手续费高于你的手续费上限。请提高上限后继续。",
+        "The fee cap is below the estimated network minimum fee. Raise the cap or the fee." to
+            "手续费上限低于预估网络最低手续费。请提高上限或手续费。",
+        "The fee must never exceed your cap." to "手续费绝不能超过你的上限。",
+        "The file is a QSC wallet.json encrypted under this passphrase. Anyone with the file can try passphrases offline, so use a long, unique passphrase of at least 12 characters and store the file offline." to
+            "该文件是用此口令加密的 QSC wallet.json。任何人都可以离线用此文件尝试口令，因此请使用至少 12 个字符的长且唯一的口令，并将文件离线保存。",
+        "The locally computed transaction hash was observed in your history." to
+            "本机计算的交易哈希已出现在你的记录中。",
+        "The node did not return all activity. Empty here does not mean there is no activity." to
+            "节点未返回全部活动记录。这里为空不代表没有活动。",
+        "The node reported the transaction as submitted. It is not confirmed until it appears in your history." to
+            "节点报告交易已提交。在交易出现在你的记录中之前，它尚未确认。",
+        "The node says it accepted the transaction. That is the node's claim, not proof: the payment is confirmed only when it appears in your history with confirmations. Do not resend while you wait." to
+            "节点称已接受该交易。这只是节点的说法，不是证明：只有当交易出现在你的记录中并有确认数时才算确认。等待期间不要重复发送。",
+        "The recipient is the sending address." to "收款地址就是付款地址。",
+        "The send did not finish cleanly, so the transaction may already be on chain. Do NOT send again yet: a second send could pay twice." to
+            "发送未正常完成，交易可能已经在链上。请先不要再次发送：重复发送可能导致重复付款。",
+        "The wallet is locked. Unlock it first." to "钱包已锁定。请先解锁。",
+        "This address has no QIP-55 checksum casing (all one case), so a typo would not be caught. Prefer the checksummed mixed-case form." to
+            "此地址没有 QIP-55 校验大小写（全部同一大小写），拼写错误不会被发现。请优先使用带校验的混合大小写形式。",
+        "This device has no PIN, pattern, password or biometric lock, so sending cannot be authenticated. Anyone holding this phone can send your funds. Set a device lock in Android Settings." to
+            "此设备没有 PIN、图案、密码或生物识别锁，因此发送无法验证身份。任何拿到此手机的人都能转走你的资金。请在 Android 设置中设置设备锁。",
+        "This device has no PIN, pattern, password or biometric lock, so this action cannot be authenticated. Anyone holding this phone can do it. Set a device lock in Android Settings." to
+            "此设备没有 PIN、图案、密码或生物识别锁，因此此操作无法验证身份。任何拿到此手机的人都能执行。请在 Android 设置中设置设备锁。",
+        "This device has no PIN, pattern, password or biometric lock, so this cannot be authenticated. Anyone holding this phone can open or erase the wallet. Set a device lock in Android Settings." to
+            "此设备没有 PIN、图案、密码或生物识别锁，因此无法验证身份。任何拿到此手机的人都能打开或删除钱包。请在 Android 设置中设置设备锁。",
+        "This wallet file is not in the expected encrypted format." to
+            "此钱包文件不是预期的加密格式。",
+        "Transaction confirmed in your history." to "交易已在你的记录中确认。",
+        "Warning: this is an IP address. TLS certificates are normally issued for a hostname, so verification will likely fail. Use the node's DNS name with grpcs://." to
+            "警告：这是一个 IP 地址。TLS 证书通常颁发给域名，因此验证很可能失败。请使用节点的 DNS 域名配合 grpcs://。",
+        "Warning: this recipient address has no checksum casing." to
+            "警告：此收款地址没有校验大小写。",
+        "Endpoint %s is not encrypted (no grpcs:// TLS). Anyone on the network path can impersonate this node, see your address and transactions, and feed the app false balances and history. Use grpcs://your-node-hostname:19009 with a valid TLS certificate instead." to
+            "节点 %s 未加密（没有 grpcs:// TLS）。网络路径上的任何人都能冒充此节点、查看你的地址和交易，并向应用提供虚假的余额和记录。请改用带有效 TLS 证书的 grpcs://你的节点域名:19009。",
+        "This device has no PIN, pattern, password or biometric lock, so the wallet cannot verify it is you. Anyone holding this phone can open the wallet and send funds. Set a device lock in Android Settings. Showing the recovery phrase and exporting a backup stay disabled until you do." to
+            "此设备没有 PIN、图案、密码或生物识别锁，因此钱包无法验证是你本人。任何拿到此手机的人都能打开钱包并转出资金。请在 Android 设置中设置设备锁。设置之前，显示助记词和导出备份将保持禁用。",
+        "This device has no PIN, pattern, password or biometric lock, so this is disabled. Set a device lock in Android Settings first." to
+            "此设备没有 PIN、图案、密码或生物识别锁，因此此功能已禁用。请先在 Android 设置中设置设备锁。",
+        "This wallet is talking to %s without encryption. Anyone on the network path can see your address and transactions and can impersonate the node. Use a grpcs:// endpoint with a valid TLS certificate (see Settings)." to
+            "此钱包正在以未加密方式连接 %s。网络路径上的任何人都能看到你的地址和交易，并可冒充节点。请使用带有效 TLS 证书的 grpcs:// 节点（见设置）。",
+        "Warning: this wallet file appears to be UNENCRYPTED. Anyone who has this file can spend the funds, and the secret key may already have been copied. Import only if you trust where the file came from, then export an encrypted backup and delete plaintext copies." to
+            "警告：此钱包文件看起来未加密。任何拥有此文件的人都能花掉资金，私钥也可能已被复制。只有信任文件来源时才导入；导入后请导出加密备份并删除明文副本。",
+        "Warning: this wallet file uses a legacy or unknown encryption format. The legacy format has no integrity protection and a weak key derivation, so a wrong passphrase or a tampered file may not be detected. After importing, export a fresh encrypted backup." to
+            "警告：此钱包文件使用旧版或未知的加密格式。旧版格式没有完整性保护，密钥派生也较弱，因此可能无法发现错误口令或被篡改的文件。导入后请导出新的加密备份。",
+        "Warning: this wallet file uses the unsupported QSCW3 format. It must not be decrypted as a legacy file; importing will likely fail. Convert it with the node or web wallet first." to
+            "警告：此钱包文件使用不受支持的 QSCW3 格式。它不能被当作旧版文件解密；导入很可能失败。请先用节点或网页钱包转换。",
+        "Warning: this file is not recognised as an encrypted QSCW2/QSCW4 wallet. It may be plaintext, legacy-encrypted, or not a wallet at all. Import only if you trust its source." to
+            "警告：此文件不是已识别的加密 QSCW2/QSCW4 钱包。它可能是明文、旧版加密文件，或根本不是钱包。只有信任来源时才导入。",
+        "Estimated network minimum: %s QSC. The fee must never exceed your cap; if the node demands more, the send must stop and ask again." to
+            "预估网络最低手续费：%s QSC。手续费绝不能超过你的上限；如果节点要求更多，发送将停止并再次询问。",
+        "Network minimum (estimated %s QSC)" to "网络最低（预估 %s QSC）",
+        "Network minimum fee is unknown (refresh first) or enter a cap yourself." to
+            "网络最低手续费未知（请先刷新）或自行输入上限。",
+        "Warning: the node connection (%s) is not encrypted. A network attacker can impersonate the node; only the local checks in this app stand between that node and your signature." to
+            "警告：节点连接（%s）未加密。网络攻击者可以冒充节点；只有本应用的本地检查保护你的签名不被该节点利用。",
     ),
 )
 

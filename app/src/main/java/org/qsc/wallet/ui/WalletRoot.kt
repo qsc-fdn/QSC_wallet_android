@@ -2,13 +2,19 @@ package org.qsc.wallet.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.ui.Alignment
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
@@ -77,6 +83,36 @@ fun WalletRoot() {
                 } else {
                     WalletNavigation(state = state, viewModel = viewModel)
                 }
+            }
+            var ackPromptDismissed by remember(state.endpoint) { mutableStateOf(false) }
+            val needsPlaintextAck = !state.locked && state.wallet != null &&
+                state.createdMnemonic == null &&
+                EndpointSecurity.needsPlaintextAcknowledgement(state.endpoint)
+            if (needsPlaintextAck && !ackPromptDismissed) {
+                AlertDialog(
+                    onDismissRequest = { ackPromptDismissed = true },
+                    title = { Text(str("Plaintext node connection")) },
+                    text = {
+                        Text(
+                            str(
+                                "This wallet is talking to %s without encryption. Anyone on the network " +
+                                    "path can see your address and transactions and can impersonate the node. " +
+                                    "Use a grpcs:// endpoint with a valid TLS certificate (see Settings).",
+                                state.endpoint,
+                            ),
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { viewModel.acknowledgePlaintextEndpoint() }) {
+                            Text(str("Connect anyway"))
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { ackPromptDismissed = true }) {
+                            Text(str("Cancel"))
+                        }
+                    },
+                )
             }
             if (!state.locked) state.createdMnemonic?.let { phrase ->
                 RecoveryPhraseDialog(

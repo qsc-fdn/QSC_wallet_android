@@ -45,7 +45,6 @@ import org.qsc.wallet.core.QscAddress
 import org.qsc.wallet.data.SendStatus
 import org.qsc.wallet.ui.WalletUiState
 import org.qsc.wallet.ui.AuthOutcome
-import org.qsc.wallet.ui.EndpointSecurity
 import org.qsc.wallet.ui.FeeEstimate
 import org.qsc.wallet.ui.SensitiveAction
 import org.qsc.wallet.ui.WalletViewModel
@@ -224,14 +223,6 @@ fun SendScreen(state: WalletUiState, viewModel: WalletViewModel, onBack: () -> U
                     color = MaterialTheme.colorScheme.error,
                 )
             }
-            if (EndpointSecurity.isPlaintextEndpoint(state.endpoint)) {
-                Text(
-                    str("Warning: the node connection (%s) is not encrypted. A network attacker can impersonate the node; only the local checks in this app stand between that node and your signature.", state.endpoint),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-
             OutlinedTextField(
                 value = amountText,
                 onValueChange = {

@@ -126,14 +126,28 @@ class NodeClient(private val endpoint: NodeEndpoint) : Closeable {
      * header hash). Untrusted: callers must compare it against the pinned
      * mainnet chain_id (TransactionCodec.verifyChainId) before signing.
      */
+    /**
+     * Chain id the node signs with: config `genesis_prev_headerhash` (the
+     * node's `network_id`) || genesis header hash, as in the node's
+     * `chainid.derived_chain_id()`. On mainnet the genesis block's own
+     * prev-header field equals the config value; on a private devnet they
+     * can differ, and the node verifies signatures with the config value, so
+     * the client must use it too. It is still only ever compared against the
+     * pinned mainnet chain id by the caller, never trusted as a chain claim.
+     */
     fun chainId(): ByteArray {
+        val info = stub.withDeadlineAfter(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .getNodeState(GetNodeStateReq.getDefaultInstance())
+            .info
         val block = stub.withDeadlineAfter(TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .getBlockByNumber(GetBlockByNumberReq.newBuilder().setBlockNumber(0).build())
             .block
-        val previous = block.header.hashHeaderPrev.toByteArray()
+        val networkId = info.networkId.toByteArray(Charsets.UTF_8)
         val genesisHash = block.header.hashHeader.toByteArray()
-        require(previous.isNotEmpty() && genesisHash.isNotEmpty()) { "the node did not return the genesis header" }
-        return previous + genesisHash
+        require(networkId.isNotEmpty() && genesisHash.isNotEmpty()) {
+            "the node did not return the genesis header or network id"
+        }
+        return networkId + genesisHash
     }
 
     fun prepareTransfer(publicKey: ByteArray, to: ByteArray, amountShor: Long, feeShor: Long): Transaction {
