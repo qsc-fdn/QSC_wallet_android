@@ -188,12 +188,14 @@ fun SendScreen(state: WalletUiState, viewModel: WalletViewModel, onBack: () -> U
                     recipient = it.trim()
                     localError = null
                 },
+                enabled = !state.busy,
                 label = { Text(str("Recipient address")) },
                 placeholder = { Text("Q…") },
                 singleLine = false,
                 maxLines = 3,
                 trailingIcon = {
                     IconButton(
+                        enabled = !state.busy,
                         onClick = {
                             clipboard.getText()?.text?.let {
                                 recipient = it.trim()
@@ -229,11 +231,13 @@ fun SendScreen(state: WalletUiState, viewModel: WalletViewModel, onBack: () -> U
                     amountText = it.filter { c -> c.isDigit() || c == '.' }
                     localError = null
                 },
+                enabled = !state.busy,
                 label = { Text(str("Amount (QSC)")) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 trailingIcon = {
                     TextButton(
+                        enabled = !state.busy,
                         onClick = {
                             val cap = feeCapShor ?: feeShor ?: 0
                             val max = if (state.balanceKnown) {
@@ -255,6 +259,7 @@ fun SendScreen(state: WalletUiState, viewModel: WalletViewModel, onBack: () -> U
                     feeText = it.filter { c -> c.isDigit() || c == '.' }
                     localError = null
                 },
+                enabled = !state.busy,
                 label = { Text(str("Fee (QSC, optional)")) },
                 supportingText = { Text(str("Leave empty to pay the network minimum, up to the fee cap below. Zero does not mean a zero fee.")) },
                 singleLine = true,
@@ -268,6 +273,7 @@ fun SendScreen(state: WalletUiState, viewModel: WalletViewModel, onBack: () -> U
                     feeCapText = it.filter { c -> c.isDigit() || c == '.' }
                     localError = null
                 },
+                enabled = !state.busy,
                 label = { Text(str("Maximum fee cap (QSC)")) },
                 supportingText = {
                     Text(
