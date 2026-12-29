@@ -120,6 +120,8 @@ val ChineseTexts = Texts(
         "Transaction submitted" to "交易已提交",
         "The node accepted the transaction." to "节点已接受该交易。",
         "Transaction hash" to "交易哈希",
+        "Transaction submitted. It is pending until it is included in a block." to
+            "交易已提交。在被打包进区块之前，它处于待确认状态。",
 
         // Settings screen.
         "Network" to "网络",

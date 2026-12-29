@@ -39,6 +39,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import org.qsc.wallet.data.HistoryItem
 import org.qsc.wallet.ui.WalletUiState
 import org.qsc.wallet.ui.EndpointSecurity
 import org.qsc.wallet.ui.WalletViewModel
@@ -67,6 +68,22 @@ fun HomeScreen(
     val clipboard = LocalClipboardManager.current
     val copiedText = str("Address copied")
     var showSignOut by remember { mutableStateOf(false) }
+
+    // Pending sends are shown first, as "Pending", until the background check
+    // sees the transaction in history and the list refreshes.
+    val pendingItems = state.pendingTxns
+        .filter { p -> state.history.none { it.txHash.equals(p.txHash, ignoreCase = true) } }
+        .map { p ->
+            HistoryItem(
+                txHash = p.txHash,
+                incoming = false,
+                amountShor = p.amountShor,
+                counterparty = p.recipient,
+                timestampSeconds = p.submittedAtMs / 1000,
+                confirmations = 0,
+            )
+        }
+    val activity = pendingItems + state.history
 
     Scaffold(
         containerColor = QscBackground,
@@ -187,7 +204,7 @@ fun HomeScreen(
                     }
                 }
             }
-            if (state.history.isEmpty()) {
+            if (activity.isEmpty()) {
                 item {
                     val activityUnknown = !state.historyComplete ||
                         (state.balanceError != null && !state.balanceKnown)
@@ -214,7 +231,7 @@ fun HomeScreen(
                     }
                 }
             } else {
-                items(state.history, key = { it.txHash }) { item ->
+                items(activity, key = { it.txHash }) { item ->
                     QscCard(modifier = Modifier.padding(horizontal = 0.dp)) {
                         ActivityRow(item)
                     }

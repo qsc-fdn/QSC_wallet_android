@@ -18,6 +18,12 @@ const val EXPORT_MIN_PASSPHRASE_LENGTH = 12
 /** Re-authenticate when returning from background after this long. */
 const val AUTO_LOCK_TIMEOUT_MS = 60_000L
 
+/** How often the wallet checks history for a pending send. */
+const val PENDING_POLL_MS = 3_000L
+
+/** How long the wallet checks history for a pending send before it gives up. */
+const val PENDING_CONFIRM_TIMEOUT_MS = 300_000L
+
 // ---------------------------------------------------------------------------
 // Endpoint transport
 // ---------------------------------------------------------------------------

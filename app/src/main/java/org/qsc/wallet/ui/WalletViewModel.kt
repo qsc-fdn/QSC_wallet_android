@@ -2,16 +2,21 @@ package org.qsc.wallet.ui
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.qsc.wallet.core.SignatureScheme
 import org.qsc.wallet.core.WalletEntry
 import org.qsc.wallet.data.HistoryItem
+import org.qsc.wallet.data.PendingTx
 import org.qsc.wallet.data.SendRefusedException
 import org.qsc.wallet.data.SendResult
 import org.qsc.wallet.data.SendStatus
@@ -56,6 +61,8 @@ data class WalletUiState(
     val stakedShor: Long = 0,
     val pendingRewardShor: Long = 0,
     val history: List<HistoryItem> = emptyList(),
+    /** Pushed transactions not yet seen in history; shown as pending. */
+    val pendingTxns: List<PendingTx> = emptyList(),
     val blockHeight: Long? = null,
     val synced: Boolean? = null,
     val networkId: String? = null,
@@ -69,7 +76,11 @@ data class WalletUiState(
     val restoring: Boolean = false,
 )
 
-class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
+class WalletViewModel(
+    private val repository: WalletRepository,
+    // Wall clock for pending-transaction times; injectable for tests.
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) : ViewModel() {
     private val _state = MutableStateFlow(
         WalletUiState(
             endpoint = repository.endpoint().toString(),
@@ -84,6 +95,7 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
 
     private var backgroundedAtMs: Long? = null
     private var lastAuthenticatedAtMs: Long = 0L
+    private var confirmJob: Job? = null
 
     init {
         restore()
@@ -129,6 +141,7 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
                 )
             }
             refresh()
+            restorePending()
             return
         }
         if (!current.storedWallet) {
@@ -151,6 +164,7 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
                     )
                 }
                 refresh()
+                restorePending()
             } catch (e: Exception) {
                 _state.update { it.copy(error = messageOf(e)) }
             } finally {
@@ -167,6 +181,7 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
     /** Lock now: drop the wallet from UI state; unlock reloads it. */
     fun lockNow() {
         if (!_state.value.storedWallet && _state.value.wallet == null && pendingWallet == null) return
+        cancelConfirmMonitor()
         _state.update {
             it.copy(
                 locked = true,
@@ -176,6 +191,7 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
                 balanceKnown = false,
                 balanceError = null,
                 history = emptyList(),
+                pendingTxns = emptyList(),
                 blockHeight = null,
                 synced = null,
             )
@@ -426,29 +442,54 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
             try {
                 val result = repository.send(recipient, amountShor, feeShor, feeCapShor)
                 when (result.status) {
-                    SendStatus.CONFIRMED -> _state.update {
-                        it.copy(sent = result, notice = t("Transaction confirmed in your history."))
+                    SendStatus.SUBMITTED_UNCONFIRMED -> {
+                        // The node accepted the transaction. Show it as pending
+                        // at once, return to the home screen, and check history
+                        // in the background until it is included or times out.
+                        val sender = _state.value.wallet?.address
+                        if (sender != null && result.txHash.isNotBlank()) {
+                            addPending(
+                                PendingTx(
+                                    txHash = result.txHash,
+                                    senderAddress = sender,
+                                    recipient = recipient,
+                                    amountShor = amountShor,
+                                    feeShor = result.feeShor,
+                                    feeCapShor = feeCapShor,
+                                    submittedAtMs = nowMs(),
+                                ),
+                            )
+                        }
+                        _state.update {
+                            it.copy(
+                                sent = result,
+                                notice = t("Transaction submitted. It is pending until it is included in a block."),
+                            )
+                        }
+                        refresh(showSpinner = false)
                     }
-                    SendStatus.SUBMITTED_UNCONFIRMED -> _state.update {
-                        it.copy(
-                            sent = result,
-                            notice = t("The node reported the transaction as submitted. It is not confirmed until it appears in your history."),
-                        )
+                    SendStatus.CONFIRMED -> {
+                        _state.update {
+                            it.copy(sent = result, notice = t("Transaction confirmed in your history."))
+                        }
+                        refresh(showSpinner = false)
                     }
-                    SendStatus.UNKNOWN -> _state.update {
-                        it.copy(
-                            submitUnknown = SubmitUnknown(
-                                recipient = recipient,
-                                amountShor = amountShor,
-                                feeCapShor = feeCapShor,
-                                detail = result.description,
-                            ),
-                            error = null,
-                            notice = null,
-                        )
+                    SendStatus.UNKNOWN -> {
+                        _state.update {
+                            it.copy(
+                                submitUnknown = SubmitUnknown(
+                                    recipient = recipient,
+                                    amountShor = amountShor,
+                                    feeCapShor = feeCapShor,
+                                    detail = result.description,
+                                ),
+                                error = null,
+                                notice = null,
+                            )
+                        }
+                        refresh(showSpinner = false)
                     }
                 }
-                refresh(showSpinner = false)
             } catch (e: Exception) {
                 val message = messageOf(e)
                 // Only transport/outcome failures after the push are unknown.
@@ -485,6 +526,83 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
     fun acknowledgeSubmitUnknown() {
         _state.update { it.copy(submitUnknown = null) }
         refresh(showSpinner = false)
+    }
+
+    private fun addPending(tx: PendingTx) {
+        val list = _state.value.pendingTxns
+            .filterNot { it.txHash.equals(tx.txHash, ignoreCase = true) } + tx
+        _state.update { it.copy(pendingTxns = list) }
+        repository.savePending(list)
+        startConfirmMonitor()
+    }
+
+    /** Reload pending transactions for the open wallet and resume checking. */
+    private fun restorePending() {
+        val entry = _state.value.wallet ?: return
+        val stored = repository.loadPending()
+            .filter { it.senderAddress.equals(entry.address, ignoreCase = true) }
+        if (stored.isEmpty()) return
+        _state.update { it.copy(pendingTxns = stored) }
+        startConfirmMonitor()
+    }
+
+    private fun cancelConfirmMonitor() {
+        confirmJob?.cancel()
+        confirmJob = null
+    }
+
+    /**
+     * Background check for pending transactions. Polls history until the
+     * locally computed hash appears, then refreshes balance and history. A
+     * read error keeps waiting (it is not evidence of absence). After the
+     * timeout the row is removed and the user is told to check history.
+     */
+    private fun startConfirmMonitor() {
+        if (confirmJob?.isActive == true) return
+        confirmJob = viewModelScope.launch {
+            while (isActive) {
+                val pending = _state.value.pendingTxns
+                if (pending.isEmpty() || _state.value.wallet == null || _state.value.locked) break
+                val stillPending = ArrayList<PendingTx>()
+                var includedAny = false
+                var timedOutAny = false
+                for (tx in pending) {
+                    val included = try {
+                        repository.hasTransaction(tx.txHash)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val now = nowMs()
+                    when {
+                        included == true -> includedAny = true
+                        now - tx.submittedAtMs >= PENDING_CONFIRM_TIMEOUT_MS -> timedOutAny = true
+                        else -> stillPending += tx
+                    }
+                }
+                if (includedAny || timedOutAny) {
+                    _state.update { it.copy(pendingTxns = stillPending) }
+                    repository.savePending(stillPending)
+                    if (includedAny) {
+                        _state.update {
+                            it.copy(notice = t("Transaction confirmed in your history."))
+                        }
+                    } else {
+                        _state.update {
+                            it.copy(
+                                notice = t(
+                                    "The node reported the transaction as submitted. It is not confirmed until it appears in your history.",
+                                ),
+                            )
+                        }
+                    }
+                    refresh(showSpinner = false)
+                }
+                if (stillPending.isEmpty()) break
+                delay(PENDING_POLL_MS)
+            }
+        }
     }
 
     suspend fun buildExport(passphrase: CharArray): String {
@@ -531,6 +649,7 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
 
     fun signOut() {
         pendingWallet = null
+        cancelConfirmMonitor()
         repository.signOut()
         // Signed out is not locked: WalletRoot shows the onboarding screen
         // with the "Open saved wallet" card, and opening it authenticates.
@@ -553,6 +672,7 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
     /** The user closed the new recovery phrase check. Delete the new wallet. */
     fun cancelWalletCreation() {
         pendingWallet = null
+        cancelConfirmMonitor()
         _state.value = WalletUiState(
             endpoint = repository.endpoint().toString(),
             language = repository.language(),
@@ -566,6 +686,7 @@ class WalletViewModel(private val repository: WalletRepository) : ViewModel() {
         // no-device-lock warning). No locked check here: erasing an
         // unopenable stored wallet from onboarding must stay possible.
         pendingWallet = null
+        cancelConfirmMonitor()
         repository.deleteWallet()
         _state.value = WalletUiState(
             endpoint = repository.endpoint().toString(),

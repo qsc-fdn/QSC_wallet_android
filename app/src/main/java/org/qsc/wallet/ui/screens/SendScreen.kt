@@ -31,6 +31,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,7 +43,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import org.qsc.wallet.core.QscAddress
-import org.qsc.wallet.data.SendStatus
 import org.qsc.wallet.ui.WalletUiState
 import org.qsc.wallet.ui.AuthOutcome
 import org.qsc.wallet.ui.FeeEstimate
@@ -68,6 +68,15 @@ import org.qsc.wallet.ui.theme.QscText
 fun SendScreen(state: WalletUiState, viewModel: WalletViewModel, onBack: () -> Unit) {
     val entry = state.wallet ?: return
     val clipboard = LocalClipboardManager.current
+
+    // A send was submitted: the sending screen closes at once. The transaction
+    // is pending on the home screen and is checked in the background.
+    LaunchedEffect(state.sent) {
+        if (state.sent != null) {
+            viewModel.clearSent()
+            onBack()
+        }
+    }
     var recipient by remember { mutableStateOf("") }
     var amountText by remember { mutableStateOf("") }
     var feeText by remember { mutableStateOf("") }
@@ -472,57 +481,6 @@ fun SendScreen(state: WalletUiState, viewModel: WalletViewModel, onBack: () -> U
             },
             dismissButton = {
                 TextButton(onClick = { viewModel.refresh() }) { Text(str("Refresh")) }
-            },
-        )
-    }
-
-    state.sent?.let { sent ->
-        AlertDialog(
-            onDismissRequest = {
-                viewModel.clearSent()
-                onBack()
-            },
-            title = {
-                Text(
-                    if (sent.status == SendStatus.CONFIRMED) {
-                        str("Transaction confirmed")
-                    } else {
-                        str("Node reported: submitted (not yet confirmed)")
-                    },
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        if (sent.status == SendStatus.CONFIRMED) {
-                            str("The locally computed transaction hash was observed in your history.")
-                        } else {
-                            str("The node says it accepted the transaction. That is the node's claim, not proof: the payment is confirmed only when it appears in your history with confirmations. Do not resend while you wait.")
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    if (sent.feeShor > 0) {
-                        ReviewLine(str("Fee paid"), "${formatQscGrouped(sent.feeShor)} QSC")
-                    }
-                    if (sent.description.isNotBlank()) {
-                        Text(sent.description, style = MaterialTheme.typography.labelSmall, color = QscMuted)
-                    }
-                    Text(str("Transaction hash"), style = MaterialTheme.typography.labelSmall, color = QscMuted)
-                    Text(
-                        sent.txHash.ifBlank { "—" },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = QscText,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        viewModel.clearSent()
-                        onBack()
-                    },
-                ) { Text(str("Done")) }
             },
         )
     }

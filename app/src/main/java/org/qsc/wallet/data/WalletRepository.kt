@@ -59,6 +59,20 @@ data class SendResult(
     val nonce: Long = 0,
 )
 
+/**
+ * A transaction this wallet signed and pushed, not yet seen in history.
+ * Shown as pending in the activity list until the chain includes it.
+ */
+data class PendingTx(
+    val txHash: String,
+    val senderAddress: String,
+    val recipient: String,
+    val amountShor: Long,
+    val feeShor: Long,
+    val feeCapShor: Long,
+    val submittedAtMs: Long,
+)
+
 /** Import outcome including legacy-format warnings for the UI to surface. */
 data class WalletImport(
     val entry: WalletEntry,
@@ -66,7 +80,7 @@ data class WalletImport(
     val warnings: List<String>,
 )
 
-class WalletRepository(context: Context) {
+open class WalletRepository(context: Context) {
     private val appContext = context.applicationContext
     private val vault = KeystoreVault(appContext)
     private val prefs = appContext.getSharedPreferences("qsc-wallet", Context.MODE_PRIVATE)
@@ -80,7 +94,7 @@ class WalletRepository(context: Context) {
     @Volatile
     private var sharedEndpoint: NodeEndpoint? = null
 
-    fun wallet(): Wallet? {
+    open fun wallet(): Wallet? {
         cached?.let { return it }
         val data = vault.read() ?: return null
         val wallet = WalletJson.parse(String(data, Charsets.UTF_8))
@@ -88,17 +102,17 @@ class WalletRepository(context: Context) {
         return wallet
     }
 
-    fun hasWallet(): Boolean = vault.exists()
+    open fun hasWallet(): Boolean = vault.exists()
 
-    fun isSignedOut(): Boolean = prefs.getBoolean(KEY_SIGNED_OUT, false)
+    open fun isSignedOut(): Boolean = prefs.getBoolean(KEY_SIGNED_OUT, false)
 
     /** Drop the open wallet and stay signed out until the user opens it again. */
-    fun signOut() {
+    open fun signOut() {
         cached = null
         prefs.edit().putBoolean(KEY_SIGNED_OUT, true).apply()
     }
 
-    suspend fun openSavedWallet(): Wallet? = withContext(Dispatchers.IO) {
+    open suspend fun openSavedWallet(): Wallet? = withContext(Dispatchers.IO) {
         val wallet = wallet()
         if (wallet != null) prefs.edit().putBoolean(KEY_SIGNED_OUT, false).apply()
         wallet
@@ -110,7 +124,7 @@ class WalletRepository(context: Context) {
      * requiresPlaintextAcknowledgement until the user confirms the
      * insecure-connection warning; no connection is made before that.
      */
-    fun endpoint(): NodeEndpoint {
+    open fun endpoint(): NodeEndpoint {
         val parsed = try {
             // An old build stored a previous Oracle address. Move it to the new default.
             val stored = prefs.getString(KEY_ENDPOINT, null)
@@ -141,7 +155,7 @@ class WalletRepository(context: Context) {
      * [acknowledgePlaintextEndpoint] (or [plaintextAcknowledged] here,
      * passed only after showing the warning) before it can be used.
      */
-    fun setEndpoint(input: String, plaintextAcknowledged: Boolean = false) {
+    open fun setEndpoint(input: String, plaintextAcknowledged: Boolean = false) {
         val parsed = NodeEndpoint.parse(input)
         val acknowledged = !parsed.useTls &&
             (parsed.plaintextAcknowledged || plaintextAcknowledged)
@@ -154,32 +168,32 @@ class WalletRepository(context: Context) {
     }
 
     /** Record that the user confirmed the insecure-plaintext warning for the current endpoint. */
-    fun acknowledgePlaintextEndpoint() {
+    open fun acknowledgePlaintextEndpoint() {
         prefs.edit().putBoolean(KEY_PLAINTEXT_ACK, true).apply()
         dropClient()
     }
 
-    fun language(): AppLanguage =
+    open fun language(): AppLanguage =
         AppLanguage.fromId(prefs.getString(KEY_LANGUAGE, AppLanguage.SYSTEM.id))
 
-    fun setLanguage(language: AppLanguage) {
+    open fun setLanguage(language: AppLanguage) {
         prefs.edit().putString(KEY_LANGUAGE, language.id).apply()
     }
 
-    fun texts(): Texts = textsFor(language())
+    open fun texts(): Texts = textsFor(language())
 
     /** Make a new key and phrase in memory. Call [saveWallet] only after the phrase check. */
-    suspend fun createWallet(scheme: SignatureScheme): WalletEntry = withContext(Dispatchers.IO) {
+    open suspend fun createWallet(scheme: SignatureScheme): WalletEntry = withContext(Dispatchers.IO) {
         val phrase = Bip39.generateMnemonic()
         val generated = Bip39Derivation.deriveKey(phrase, scheme, 0, "")
         entryFor(generated, scheme, phrase, 0)
     }
 
-    suspend fun saveWallet(entry: WalletEntry) = withContext(Dispatchers.IO) {
+    open suspend fun saveWallet(entry: WalletEntry) = withContext(Dispatchers.IO) {
         persist(Wallet(listOf(entry)))
     }
 
-    suspend fun restoreWallet(
+    open suspend fun restoreWallet(
         phrase: String,
         scheme: SignatureScheme,
         index: Long,
@@ -215,7 +229,7 @@ class WalletRepository(context: Context) {
      * warning); the result still flags them in [WalletImport.legacy] /
      * [WalletImport.warnings] so the UI can show the warning afterwards.
      */
-    suspend fun importWalletDetailed(
+    open suspend fun importWalletDetailed(
         text: String,
         passphrase: CharArray?,
         allowLegacy: Boolean = false,
@@ -230,18 +244,69 @@ class WalletRepository(context: Context) {
     }
 
     /** Import, refusing plaintext/legacy files. Prefer [importWalletDetailed]. */
-    suspend fun importWallet(text: String, passphrase: CharArray?): WalletEntry =
+    open suspend fun importWallet(text: String, passphrase: CharArray?): WalletEntry =
         importWalletDetailed(text, passphrase, allowLegacy = false).entry
 
-    suspend fun exportWallet(passphrase: CharArray): String = withContext(Dispatchers.IO) {
+    open suspend fun exportWallet(passphrase: CharArray): String = withContext(Dispatchers.IO) {
         val wallet = wallet() ?: throw IllegalStateException("there is no wallet to export")
         WalletJson.exportNodeWallet(wallet, passphrase)
     }
 
-    fun deleteWallet() {
+    open fun deleteWallet() {
         vault.clear()
         cached = null
-        prefs.edit().putBoolean(KEY_SIGNED_OUT, false).apply()
+        prefs.edit().putBoolean(KEY_SIGNED_OUT, false).remove(KEY_PENDING).apply()
+    }
+
+    /** Pending (pushed, not yet included) transactions saved by the UI. */
+    open fun loadPending(): List<PendingTx> {
+        val raw = prefs.getString(KEY_PENDING, null) ?: return emptyList()
+        return try {
+            val array = org.json.JSONArray(raw)
+            val list = ArrayList<PendingTx>(array.length())
+            for (i in 0 until array.length()) {
+                val o = array.getJSONObject(i)
+                list += PendingTx(
+                    txHash = o.getString("txHash"),
+                    senderAddress = o.getString("senderAddress"),
+                    recipient = o.getString("recipient"),
+                    amountShor = o.getLong("amountShor"),
+                    feeShor = o.getLong("feeShor"),
+                    feeCapShor = o.getLong("feeCapShor"),
+                    submittedAtMs = o.getLong("submittedAtMs"),
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    open fun savePending(list: List<PendingTx>) {
+        val array = org.json.JSONArray()
+        for (p in list) {
+            array.put(
+                org.json.JSONObject()
+                    .put("txHash", p.txHash)
+                    .put("senderAddress", p.senderAddress)
+                    .put("recipient", p.recipient)
+                    .put("amountShor", p.amountShor)
+                    .put("feeShor", p.feeShor)
+                    .put("feeCapShor", p.feeCapShor)
+                    .put("submittedAtMs", p.submittedAtMs),
+            )
+        }
+        prefs.edit().putString(KEY_PENDING, array.toString()).apply()
+    }
+
+    /**
+     * True if [txHashHex] (locally computed) appears in the address history.
+     * Errors propagate; the caller keeps waiting instead of treating a failed
+     * read as absence.
+     */
+    open suspend fun hasTransaction(txHashHex: String): Boolean = withContext(Dispatchers.IO) {
+        val wallet = wallet() ?: return@withContext false
+        client().hasTransaction(wallet.primary.addressBytes, txHashHex)
     }
 
     /**
@@ -249,7 +314,7 @@ class WalletRepository(context: Context) {
      * balance/history read is an error for the UI to show, never a masked
      * zero balance or empty history.
      */
-    suspend fun snapshot(): RemoteSnapshot = withContext(Dispatchers.IO) {
+    open suspend fun snapshot(): RemoteSnapshot = withContext(Dispatchers.IO) {
         val wallet = wallet() ?: throw IllegalStateException("there is no wallet")
         val entry = wallet.primary
         try {
@@ -306,12 +371,14 @@ class WalletRepository(context: Context) {
      * transaction is verified field by field against this intent and the
      * pinned mainnet chain_id before signing; any mismatch refuses.
      *
-     * Exactly one push is attempted. Success ([SendStatus.CONFIRMED]) is
-     * reported only when the locally computed tx hash is observed in
-     * history; otherwise the result is SUBMITTED_UNCONFIRMED or UNKNOWN
-     * and the caller must not retry automatically.
+     * Exactly one push is attempted, and this returns as soon as the node
+     * answers; it does not wait for a block. [SendStatus.SUBMITTED_UNCONFIRMED]
+     * means the node accepted the transaction and echoed our hash;
+     * [SendStatus.UNKNOWN] means the signature left this device and the
+     * outcome could not be determined. Inclusion is checked later in the
+     * background with [hasTransaction]; the caller must not retry automatically.
      */
-    suspend fun send(
+    open suspend fun send(
         recipient: String,
         amountShor: Long,
         feeShor: Long,
@@ -365,9 +432,7 @@ class WalletRepository(context: Context) {
         val pushOutcome = outcome
         val claimMatches = pushOutcome != null && pushOutcome.submitted &&
             pushOutcome.txHash.equals(localTxHash, ignoreCase = true)
-        val included = pollForInclusion(client, preparation.addressBytes, localTxHash)
         val status = when {
-            included -> SendStatus.CONFIRMED
             claimMatches -> SendStatus.SUBMITTED_UNCONFIRMED
             else -> SendStatus.UNKNOWN
         }
@@ -499,28 +564,6 @@ class WalletRepository(context: Context) {
         return SignedPreparation(client, signed, verifiedFee, expectedNonce, entry.addressBytes)
     }
 
-    /**
-     * Poll history for [txHashHex] (locally computed) until it appears or
-     * the bound expires. Only observed inclusion counts as confirmation;
-     * a node's SUBMITTED claim alone never does.
-     */
-    private suspend fun pollForInclusion(client: NodeClient, address: ByteArray, txHashHex: String): Boolean {
-        val deadline = System.currentTimeMillis() + INCLUSION_TIMEOUT_MS
-        while (true) {
-            try {
-                if (client.hasTransaction(address, txHashHex)) return true
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Keep polling until the deadline; a failed read is not
-                // evidence the transaction is absent.
-            }
-            val remaining = deadline - System.currentTimeMillis()
-            if (remaining <= 0) return false
-            kotlinx.coroutines.delay(minOf(INCLUSION_POLL_MS, remaining))
-        }
-    }
-
     private fun persist(wallet: Wallet) {
         vault.write(WalletJson.serialize(wallet).toByteArray(Charsets.UTF_8))
         cached = wallet
@@ -540,7 +583,6 @@ class WalletRepository(context: Context) {
         const val KEY_PLAINTEXT_ACK = "endpoint_plaintext_acknowledged"
         const val KEY_LANGUAGE = "language"
         const val KEY_SIGNED_OUT = "signed_out"
-        const val INCLUSION_TIMEOUT_MS = 75_000L
-        const val INCLUSION_POLL_MS = 3_000L
+        const val KEY_PENDING = "pending_txs"
     }
 }
