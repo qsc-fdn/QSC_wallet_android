@@ -1,0 +1,12 @@
+QSC Wallet is the Android wallet for Quantum Safe Coin (QSC), a post-quantum Layer 1 blockchain built for the Q-Day era.
+
+* ML-DSA-44/65/87 and SLH-DSA post-quantum signatures
+* Create or restore with a 24-word BIP39 phrase; keys stay on your device, encrypted with Android Keystore
+* Send/receive QSC with QR, balance/history, pending transactions
+* Export/import encrypted wallet file (QSCW2/QSCW4)
+* TLS to shorqs.com by default; node endpoint configurable, plaintext warning
+* App lock via device credential, verified signing, chain-id pinning
+* No account, no analytics, no ads, INTERNET permission only
+
+Non-custodial: nobody can recover your phrase or funds. Back it up offline. Cryptocurrency is volatile; this is not financial advice.
+More: https://www.shorqs.com/

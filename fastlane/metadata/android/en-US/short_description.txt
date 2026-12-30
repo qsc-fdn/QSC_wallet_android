@@ -1,0 +1,1 @@
+Post-quantum wallet for Quantum Safe Coin (QSC). Your keys, your coins.
